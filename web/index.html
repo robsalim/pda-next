@@ -60,6 +60,9 @@
                         <button class="title-btn" title="Свернуть все группы" onclick="treeFoldAll('sidebar-tags', true)">▲</button>
                     </span>
                 </div>
+                <div class="tree-filter">
+                    <input type="text" id="tree-filter" placeholder="Поиск по имени / группе…" oninput="treeFilterChanged()" onfocus="this.removeAttribute('readonly')" onkeydown="if(event.key==='Escape'){this.value='';treeFilterChanged()}" readonly value="">
+                </div>
                 <ul class="tag-list tree-list" id="sidebar-tags">
                     <li style="padding: 12px; color: var(--text-faint);">Загрузка тегов...</li>
                 </ul>

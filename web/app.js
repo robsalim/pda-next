@@ -1280,6 +1280,9 @@ function treeFoldSet(treeId) {
 
 function treeSaveFold(root) {
     if (!root || !root.id) return;
+    // Пока дерево отфильтровано, узлы развёрнуты принудительно — не портить
+    // сохранённое состояние сворота набором ключей от фильтрованного дерева.
+    if (root.id === 'sidebar-tags' && treeFilterQuery) return;
     const keys = [...root.querySelectorAll('.tree-fold.folded')].map(el => el.dataset.fold);
     treeFoldCache[root.id] = new Set(keys);
     try { localStorage.setItem('pda_tree_fold_' + root.id, JSON.stringify(keys)); } catch (e) { /* приватный режим - только текущая сессия */ }
@@ -1336,14 +1339,41 @@ function buildTreeHtml(tags, leafRenderer, treeId, branchDrag) {
     return html;
 }
 
+// Быстрый фильтр дерева Charts: подстрока по имени сигнала, группе или модулю.
+// Значение живёт в поле #tree-filter, поэтому переживает перерисовку дерева на
+// каждом fetchTags(). Пустая строка — дерево без фильтра, со своими своротами.
+let treeFilterQuery = '';
+
+function treeFilterChanged() {
+    const box = document.getElementById('tree-filter');
+    treeFilterQuery = ((box && box.value) || '').trim().toLowerCase();
+    renderSidebar();
+}
+
+// Совпадение по любому из полей: группа/модуль тянут за собой все свои сигналы.
+function treeTagMatches(t, q) {
+    return `${t.name || ''} ${t.group || 'Общие'} ${t.connection || 'Без подключения'}`
+        .toLowerCase().includes(q);
+}
+
 function renderSidebar() {
     const list = document.getElementById('sidebar-tags');
     if (!allTags.length) { list.innerHTML = `<li class="tree-empty">Нет сигналов в базе</li>`; return; }
-    list.innerHTML = buildTreeHtml(allTags, t => `
+    const q = treeFilterQuery;
+    const tags = q ? allTags.filter(t => treeTagMatches(t, q)) : allTags;
+    if (!tags.length) {
+        list.innerHTML = `<li class="tree-empty">Ничего не найдено по «${escHtml(q)}»</li>`;
+        treeOrderIds = [];
+        return;
+    }
+    // Во время фильтрации дерево разворачиваем принудительно: иначе совпадения
+    // останутся внутри свёрнутых веток. Для этого не передаём treeId —
+    // buildTreeHtml не применит сохранённый набор свёрнутых узлов.
+    list.innerHTML = buildTreeHtml(tags, t => `
         <li><div class="tree-leaf" data-tid="${t.id}" draggable="true"
             ondragstart="treeLeafDragStart(event, ${t.id})" onclick="treeLeafClick(event, ${t.id})">
-            ${escHtml(t.name)} <span style="color:var(--text-faint); font-size:11px;">${escHtml(t.unit || '')}</span>
-        </div></li>`, 'sidebar-tags', true);
+            ${escHtml(t.name)} [${escHtml(t.data_type || '')}]${t.unit ? ` <span style="color:var(--text-faint); font-size:11px;">${escHtml(t.unit)}</span>` : ''}
+        </div></li>`, q ? null : 'sidebar-tags', true);
     // Порядок листьев в DOM = порядок диапазонов Shift.
     treeOrderIds = [...list.querySelectorAll('.tree-leaf[data-tid]')].map(el => Number(el.dataset.tid));
     treeApplySel();
@@ -2826,13 +2856,14 @@ async function exportAllChartsPdf() {
         }
         if (!charts2.length) throw new Error('Не удалось захватить графики');
 
-        // Формируем данные для отправки
+        // Формируем данные для отправкиы
         const formData2 = new FormData();
         formData2.append('title', title);
         for (let i = 0; i < charts2.length; i++) {
             const { win, pngBlob } = charts2[i];
             formData2.append(`chart_${i}`, pngBlob, `chart_${i}.png`);
-            formData2.append(`title_${i}`, chartWindowTitle(win));
+            // Титул сигнала сверху не включаем (пользователь попросил убрать)
+// formData2.append(`title_${i}`, chartWindowTitle(win));
         }
 
         // Отправляем на сервер для генерации PDF и получаем его сразу в ответе
@@ -3080,9 +3111,12 @@ setInterval(refreshAppBadge, 5000);
     initDateTimeInputs();
     if (bitsByteSwap) updateBitsSwapButton();
     // Очистка автозаполнения WebView2: если браузер подставил что-то в поле
-    // поиска (например, логин из вкладки Database), сбрасываем.
+    // поиска (например, логин из вкладки Database), сбрасываем. Поля стартов
+    // невидимыми readonly — readonly Chromium не автозаполняет.
     const ioSearch = document.getElementById('io-search');
     if (ioSearch) ioSearch.value = '';
+    const treeFilter = document.getElementById('tree-filter');
+    if (treeFilter) treeFilter.value = '';
     await fetchTags();
     addChartWindow();
     resetLegacyChartState();
