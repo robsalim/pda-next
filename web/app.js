@@ -42,6 +42,15 @@ let bitsPaused = false;
 // до нажатия «🔍 100%».
 let chartsRectZoom = false;
 let bitsRectZoom = false;
+// Режим «📌 Заметка»: включённый тумблер превращает клик по активному окну
+// графика в добавление заметки в точку клика (X=время, Y=значение). Заметки
+// привязаны к загруженному набору (activeSetName) и к окну, без набора —
+// режим недоступен. Отдельный от rect-zoom: в режиме заметки rubber-band
+// выключение по клику не нужно.
+let chartsNoteMode = false;
+// Имя загруженного набора — ключ для заметок на сервере. null, пока состав
+// не загружен/не сохранён под именем (тогда заметки добавлять нельзя).
+let activeSetName = null;
 // Пока пользователь держит кнопку мыши на графике (rubber-band zoom uPlot'а,
 // перетаскивание курсоров X1/X2, пан за ось), live-тик обязан молчать: иначе
 // setData перетирает массивы посреди выделения, и рамка/курсор «прыгают».
@@ -203,6 +212,30 @@ function applyRectZoomToBits(on) {
     u.cursor.drag.x = true;
     u.cursor.drag.y = on;
     u.cursor.drag.setScale = true;
+}
+
+/// Переключить режим заметки. Подсвечивает кнопку зелёным, как rect-zoom.
+function toggleNoteMode() {
+    chartsNoteMode = !chartsNoteMode;
+    updateNoteModeButton();
+    if (chartsNoteMode) {
+        if (!activeSetName) {
+            chartsStatusLine('Заметки: сначала сохраните или загрузите набор', true);
+            chartsNoteMode = false;
+            updateNoteModeButton();
+            return;
+        }
+        chartsStatusLine('Режим заметки: кликните по графику для добавления');
+    } else {
+        chartsStatusLine('Режим заметки выключен');
+    }
+}
+
+function updateNoteModeButton() {
+    const btn = document.getElementById('btn-note-charts');
+    if (!btn) return;
+    btn.classList.toggle('btn-add', chartsNoteMode);
+    btn.classList.toggle('btn-action', !chartsNoteMode);
 }
 
 // Разбор подписи окна: полный цикл «15 мин» проверяем раньше «5 мин»,
@@ -378,12 +411,12 @@ async function loadArchOverview() {
     archOverviewGaps = [];
     const u = new uPlot({
         width: box.clientWidth || 800,
-        height: 110,
+        height: 100,
         scales: { x: { time: true, min: startMs / 1000, max: endMs / 1000 } },
         axes: [
             // Одна короткая ось времени внизу; Y скрываем — обзорные подписи только мешают.
             // uPlot ждёт от values() массив пар [метка, разделитель].
-            { side: 2, size: 20, gap: 2, stroke: tc.axis, grid: { show: false },
+            { side: 2, size: 24, gap: 2, stroke: tc.axis, grid: { show: false },
               values: (u, ticks) => ticks.map(t => [fmtShortTick(t, (endMs - startMs) / 1000), ""]) },
             { show: false },
         ],
@@ -404,7 +437,7 @@ async function loadArchOverview() {
     if (!archOverviewResize) {
         archOverviewResize = new ResizeObserver(() => {
             if (archOverviewChart && box.clientWidth)
-                archOverviewChart.setSize({ width: box.clientWidth, height: 110 });
+                archOverviewChart.setSize({ width: box.clientWidth, height: 100 });
         });
         archOverviewResize.observe(box);
     }
@@ -621,6 +654,176 @@ function axisPanCursor(down) {
           `<path d="M7 12V6.6a1.5 1.5 0 0 1 3 0V11m0-5.9a1.5 1.5 0 0 1 3 0V11m0-4.4a1.5 1.5 0 0 1 3 0V11m0-2.9a1.5 1.5 0 0 1 3 0v6.4c0 3.6-2.6 6.6-6.2 6.6-3 0-4.8-1.6-6.2-4L5 13.6c-.8-1.4 1.2-2.6 2.2-1.4l.8 1Z" ` +
           `fill="${g}" stroke="${k}" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
     return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 12 6, ${down ? 'grabbing' : 'grab'}`;
+}
+
+// ---------------------------------------------------------------- заметки на графике
+//
+// Заметка = маркер в точке (X=время, Y=значение) + всегда видимый текст.
+// Привязана к загруженному набору (activeSetName) и к окну (win.notes).
+// Отрисовка идёт через hooks.draw плагина: на экране заметки рисуются сами,
+// а экспорт в тёмной теме берёт этот же canvas, поэтому дорисовка ему не
+// нужна. Для PDF/светлой темы (uPlot пересоздаётся без плагинов) есть
+// drawNotesOnChart, вызываемая напрямую.
+
+/// Максимальная ширина текстового блока заметки в CSS-пикселях.
+const NOTE_TEXT_MAX_W = 180;
+
+/// Перенос текста заметки на строки по словам, шириной не больше maxW (px).
+function wrapNoteText(ctx, text, maxW) {
+    const out = [];
+    for (const raw of String(text).split('\n')) {
+        const words = raw.split(/\s+/).filter(Boolean);
+        if (!words.length) { out.push(''); continue; }
+        let line = '';
+        for (const w of words) {
+            const test = line ? line + ' ' + w : w;
+            if (ctx.measureText(test).width > maxW && line) { out.push(line); line = w; }
+            else line = test;
+        }
+        if (line) out.push(line);
+    }
+    return out.length ? out : [''];
+}
+
+/// Рисует заметки на ctx графика u (ctx = u.ctx). lightMode — цвета под светлую
+/// тему (для PDF). Координаты ctx в device-пикселях, поэтому размеры умножаем
+/// на pxRatio (uPlot не масштабирует ctx).
+function drawNotesOnChart(u, notes, lightMode) {
+    if (!notes || !notes.length) return;
+    const ctx = u.ctx;
+    const bb = u.bbox;
+    const pr = uPlot.pxRatio || 1;
+    // Цвета под обе темы: маркер жёлто-оранжевый (виден и на белом, и на тёмном),
+    // подложка полупрозрачная, текст — цветом освещения текущей темы.
+    const ink = lightMode ? '#111111' : (cssVar('--text') || '#ffffff');
+    const accent = lightMode ? '#B26A00' : '#FFCD56';
+    const bg = lightMode ? 'rgba(255,255,255,0.9)' : 'rgba(20,20,20,0.8)';
+    const lineH = 14 * pr;
+    const padX = 5 * pr, padY = 3 * pr;
+    ctx.save();
+    ctx.font = `${11 * pr}px sans-serif`;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    for (const n of notes) {
+        const px = u.valToPos(n.x, 'x', true);
+        const py = u.valToPos(n.y, 'y', true);
+        if (px < bb.left || px > bb.left + bb.width) continue;   // вне окна по X
+        // Маркер — кружок в точке.
+        ctx.fillStyle = accent;
+        ctx.strokeStyle = lightMode ? '#7a4a00' : '#000';
+        ctx.lineWidth = pr;
+        ctx.beginPath();
+        ctx.arc(px, py, 4 * pr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        // Текст с подложкой: по возможности над маркером, иначе под ним.
+        const lines = wrapNoteText(ctx, n.text, NOTE_TEXT_MAX_W * pr);
+        let tw = 0;
+        for (const ln of lines) tw = Math.max(tw, ctx.measureText(ln).width);
+        const boxW = tw + padX * 2;
+        const boxH = lines.length * lineH + padY * 2;
+        let bx = px + 8 * pr;
+        if (bx + boxW > bb.left + bb.width) bx = px - 8 * pr - boxW;
+        bx = Math.max(bb.left, Math.min(bx, bb.left + bb.width - boxW));
+        let by = py - boxH - 6 * pr;
+        if (by < bb.top) by = py + 6 * pr;
+        ctx.fillStyle = bg;
+        ctx.fillRect(bx, by, boxW, boxH);
+        ctx.strokeStyle = accent;
+        ctx.strokeRect(bx + pr / 2, by + pr / 2, boxW - pr, boxH - pr);
+        ctx.fillStyle = ink;
+        for (let i = 0; i < lines.length; i++)
+            ctx.fillText(lines[i], bx + padX, by + padY + i * lineH);
+    }
+    ctx.restore();
+}
+
+/// Экспортная дорисовка заметок на готовом ctx (светлая тема PDF/PNG), где u —
+/// временный uPlot с теми же осями, что и картинка.
+function drawNotesExport(ctx, u, notes) {
+    if (!notes || !notes.length) return;
+    const save = ctx.save;
+    // drawNotesOnChart работает через u.ctx; временно подменяем, чтобы
+    // использовать ту же логику позиционирования и переноса.
+    const orig = u.ctx;
+    try { u.ctx = ctx; drawNotesOnChart(u, notes, true); }
+    finally { u.ctx = orig; }
+}
+
+/// Плагин заметок: рисует win.notes на каждом кадре и перехватывает клики
+/// (создание в режиме заметки, редактирование по клику на маркер).
+function notesPlugin(win) {
+    return {
+        hooks: {
+            ready: (u) => {
+                const plot = u.root.querySelector('.u-over');
+                if (!plot) return;
+                // Capture на u.root: срабатывает раньше bubble-клика uPlot (X1)
+                // и раньше rubber-band, поэтому можем подавить их для заметки.
+                u.root.addEventListener('click', (e) => {
+                    if (e.button !== 0) return;
+                    const rect = plot.getBoundingClientRect();
+                    if (e.clientX < rect.left || e.clientX > rect.right ||
+                        e.clientY < rect.top || e.clientY > rect.bottom) return;
+                    const w = chartWindows.find(x => x.chart === u);
+                    if (!w || w.id !== activeWindowId || !activeSetName) return;
+                    // Режим заметки: клик = новая заметка в точке.
+                    if (chartsNoteMode) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const x = u.posToVal(e.clientX - rect.left, 'x');
+                        const y = u.posToVal(e.clientY - rect.top, 'y');
+                        if (x == null || y == null) return;
+                        openNoteCreateDialog(w, x, y);
+                        return;
+                    }
+                    // Обычный режим: клик по маркеру = открыть заметку.
+                    const hit = noteHit(u, w.notes, e.clientX, e.clientY);
+                    if (hit) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        openNoteEditDialog(w, hit);
+                    }
+                }, true);
+            },
+            draw: (u) => drawNotesOnChart(u, win.notes, document.body.classList.contains('light')),
+        }
+    };
+}
+
+/// Заметка под курсором: курсор рядом с маркером (радиус допуска) или внутри
+/// текстовой плашки. Возвращает объект заметки или null.
+function noteHit(u, notes, clientX, clientY) {
+    if (!notes || !notes.length) return null;
+    const cv = u.ctx.canvas;
+    const cr = cv.getBoundingClientRect();
+    if (!cr.width) return null;
+    const scale = cv.width / cr.width;          // CSS-px -> device-px
+    const dx = (clientX - cr.left) * scale;
+    const dy = (clientY - cr.top) * scale;
+    const pr = uPlot.pxRatio || 1;
+    const bb = u.bbox;
+    const lineH = 14 * pr, padX = 5 * pr, padY = 3 * pr;
+    u.ctx.save();
+    u.ctx.font = `${11 * pr}px sans-serif`;
+    for (const n of notes) {
+        const px = u.valToPos(n.x, 'x', true);
+        const py = u.valToPos(n.y, 'y', true);
+        if (px < bb.left || px > bb.left + bb.width) continue;
+        if (Math.hypot(dx - px, dy - py) <= 8 * pr) { u.ctx.restore(); return n; }
+        const lines = wrapNoteText(u.ctx, n.text, NOTE_TEXT_MAX_W * pr);
+        let tw = 0;
+        for (const ln of lines) tw = Math.max(tw, u.ctx.measureText(ln).width);
+        const boxW = tw + padX * 2, boxH = lines.length * lineH + padY * 2;
+        let bx = px + 8 * pr;
+        if (bx + boxW > bb.left + bb.width) bx = px - 8 * pr - boxW;
+        bx = Math.max(bb.left, Math.min(bx, bb.left + bb.width - boxW));
+        let by = py - boxH - 6 * pr;
+        if (by < bb.top) by = py + 6 * pr;
+        if (dx >= bx && dx <= bx + boxW && dy >= by && dy <= by + boxH) { u.ctx.restore(); return n; }
+    }
+    u.ctx.restore();
+    return null;
 }
 
 function wheelZoomPlugin(chartType, cursors) {
@@ -1366,7 +1569,7 @@ function addChartWindow() {
         if (ids.length) addSignals(ids);
     });
     attachResizeHandle(box);
-    const win = { id, signals: [], chart: null, zoomed: false, cursors: makeCursors() };
+    const win = { id, signals: [], chart: null, zoomed: false, cursors: makeCursors(), notes: [] };
     // ResizeObserver (аналог live-ресайза Qt-виджета): uPlot перерисовывается
     // при любой смене размеров контейнера — ручка ресайза, сворачивание панелей, окно браузера.
     const ro = new ResizeObserver(() => resizeChart(win.chart, win));
@@ -1597,6 +1800,7 @@ async function saveChartPreset() {
     if (!name) return chartsStatusLine('Введите имя набора', true);
     try {
         await apiPost('/api/charts/presets/save', Object.assign({ name }, chartState()));
+        setActiveSetName(name);   // набор сохранён — он теперь активен для заметок
         closeModal();
         chartsStatusLine(`Набор «${name}» сохранён`);
     } catch (e) { chartsStatusLine('Ошибка сохранения набора: ' + e.message, true); }
@@ -1629,7 +1833,25 @@ async function applyChartSet(i) {
     while (chartWindows.length > 1) removeChartWindow(chartWindows[chartWindows.length - 1].id);
     clearCharts();
     const ok = await applyChartPreset(set);
+    // Набор стал активным — под ним можно вести заметки; подгружаем его заметки.
+    setActiveSetName(set.name);
+    await loadSetNotes(set.name);
     chartsStatusLine(ok ? `Загружен набор «${set.name}»` : `Набор «${set.name}» пуст`, !ok);
+}
+
+/// Чистит заметки всех окон и загружает их для набора name, раскладывая по
+/// окнам согласно полю win каждой заметки.
+async function loadSetNotes(name) {
+    chartWindows.forEach(w => { w.notes = []; });
+    if (!name) { chartWindows.forEach(w => w.chart?.redraw(false)); return; }
+    let resp;
+    try { resp = await apiGet('/api/charts/notes?set=' + encodeURIComponent(name)); }
+    catch (e) { chartsStatusLine('Не удалось загрузить заметки: ' + e.message, true); return; }
+    for (const n of (resp && resp.notes) || []) {
+        const w = chartWindows[n.win || 0];
+        if (w) (w.notes || (w.notes = [])).push(n);
+    }
+    chartWindows.forEach(w => w.chart?.redraw(false));
 }
 
 async function deleteChartSet(i) {
@@ -1638,8 +1860,109 @@ async function deleteChartSet(i) {
     if (!(await confirmBox(`Удалить набор «${set.name}»?`, { yes: 'Удалить', no: 'Отмена' }))) return;
     try {
         await apiPost('/api/charts/presets/delete', { name: set.name });
+        // Удаляли активный набор — снимаем привязку заметок, иначе кнопка
+        // «Заметка» писала бы в несуществующий набор.
+        if (activeSetName === set.name) setActiveSetName(null);
         await loadChartPresetDialog(); // список перечитан и снова открыт
     } catch (e) { chartsStatusLine('Ошибка удаления набора: ' + e.message, true); }
+}
+
+// --------------------------------------------------------------- заметки: диалоги
+//
+// Заметки принадлежат активному набору (activeSetName) и окну по его индексу в
+// chartWindows. Диалоги используют общий openModal; после записи на сервер
+// заметка добавляется/обновляется в win.notes и график перерисовывается.
+
+/// Запоминаем активный набор — он и есть ключ для заметок. Ставится только при
+/// загрузке/сохранении набора в ЭТОЙ сессии: после F5 состав пустой, и вешать
+/// заметки на набор, которого нет на экране, нельзя.
+function setActiveSetName(name) {
+    activeSetName = name;
+    if (!name && chartsNoteMode) { chartsNoteMode = false; updateNoteModeButton(); }
+}
+
+function fmtNoteDate(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return isNaN(d) ? '' : d.toLocaleString('ru-RU');
+}
+
+function openNoteCreateDialog(win, x, y) {
+    const when = fmtNoteDate(new Date().toISOString());
+    openModal(`<h3>Новая заметка</h3>
+        <div class="note-meta">Время: ${escHtml(formatTime(x))} · ${escHtml(when)}</div>
+        <div class="modal-form-row"><textarea id="note-text" rows="4" placeholder="Текст заметки…" maxlength="1000"></textarea></div>
+        <div class="modal-btns"><button class="btn-del" onclick="closeModal()">Отмена</button>
+        <button class="btn-action" id="note-add-btn">Добавить</button></div>`,
+        box => {
+            const ta = box.querySelector('#note-text');
+            ta.focus();
+            const submit = () => submitNoteCreate(win, x, y);
+            box.querySelector('#note-add-btn').addEventListener('click', submit);
+            ta.addEventListener('keydown', e => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submit();
+            });
+        });
+}
+
+async function submitNoteCreate(win, x, y) {
+    const ta = document.getElementById('note-text');
+    const text = ta ? ta.value.trim() : '';
+    if (!text) { if (ta) ta.focus(); return; }
+    const btn = document.getElementById('note-add-btn');
+    if (btn) btn.disabled = true;
+    try {
+        const note = await apiPost('/api/charts/notes',
+            { set: activeSetName, text, x, y, win: chartWindows.indexOf(win) });
+        (win.notes || (win.notes = [])).push(note);
+        closeModal();
+        win.chart?.redraw(false);
+        chartsStatusLine('Заметка добавлена');
+    } catch (e) {
+        if (btn) btn.disabled = false;
+        chartsStatusLine('Ошибка добавления заметки: ' + e.message, true);
+    }
+}
+
+function openNoteEditDialog(win, note) {
+    const when = fmtNoteDate(note.created);
+    openModal(`<h3>Заметка</h3>
+        <div class="note-meta">Время: ${escHtml(formatTime(note.x))}${when ? ' · ' + escHtml(when) : ''}</div>
+        <div class="modal-form-row"><textarea id="note-text" rows="4" maxlength="1000">${escHtml(note.text)}</textarea></div>
+        <div class="modal-btns"><button class="btn-del" id="note-del-btn">Удалить</button>
+        <button class="btn-plain" onclick="closeModal()">Отмена</button>
+        <button class="btn-action" id="note-save-btn">Сохранить</button></div>`,
+        box => {
+            box.querySelector('#note-text').focus();
+            box.querySelector('#note-save-btn').addEventListener('click', () => submitNoteEdit(win, note));
+            box.querySelector('#note-del-btn').addEventListener('click', () => submitNoteDelete(win, note));
+        });
+}
+
+async function submitNoteEdit(win, note) {
+    const ta = document.getElementById('note-text');
+    const text = ta ? ta.value.trim() : '';
+    if (!text) { if (ta) ta.focus(); return; }
+    try {
+        await apiPost('/api/charts/notes/update', { set: activeSetName, id: note.id, text });
+        note.text = text;
+        closeModal();
+        win.chart?.redraw(false);
+        chartsStatusLine('Заметка обновлена');
+    } catch (e) { chartsStatusLine('Ошибка сохранения заметки: ' + e.message, true); }
+}
+
+async function submitNoteDelete(win, note) {
+    if (!(await confirmBox('Удалить заметку?', { yes: 'Удалить', no: 'Отмена' }))) return;
+    try {
+        await apiPost('/api/charts/notes/delete', { set: activeSetName, id: note.id });
+        const arr = win.notes || [];
+        const i = arr.indexOf(note);
+        if (i >= 0) arr.splice(i, 1);
+        closeModal();
+        win.chart?.redraw(false);
+        chartsStatusLine('Заметка удалена');
+    } catch (e) { chartsStatusLine('Ошибка удаления заметки: ' + e.message, true); }
 }
 
 function fmtHoverValue(v) {
@@ -1967,7 +2290,7 @@ function rebuildChartWindow(win, forceFit = false) {
             x: { time: true, min: fit ? tMin : undefined, max: fit ? tMax : undefined },
             y: yR ? { min: yR.min, max: yR.max } : {},
         },
-        plugins: [wheelZoomPlugin('charts', win.cursors)],
+        plugins: [wheelZoomPlugin('charts', win.cursors), notesPlugin(win)],
         axes: [{ stroke: tc.axis, grid: { stroke: tc.grid } }, { stroke: tc.axis, grid: { stroke: tc.grid } }],
         series, cursor: { drag: { x: true, y: chartsRectZoom } },
         // ВАЖНО: значения opts.hooks uPlot вызывает как массивы (hooks[name].forEach),
@@ -2350,6 +2673,7 @@ function chartPngBlob(win, lightMode = false) {
             ctx.fillRect(0, 0, out.width, out.height);
             ctx.drawImage(tmpCanvas, 0, 0);
             drawCursorExport(ctx, out.width, win.cursors, true);
+            drawNotesExport(ctx, tmpChart, win.notes);
             drawLegend(ctx, out.width, tmpCanvas.height, '#000000');
             // Легенда снизу (цветные подписи) оставляем,
             // а черный фон/текст под legends высотой регулируется через legendHeight

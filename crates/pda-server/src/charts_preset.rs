@@ -45,13 +45,42 @@ pub struct ChartNote {
     pub x: f64,
     /// Y-координата (величина/ось значения в единицах графика)
     pub y: f64,
+    /// Индекс окна графика, к которому привязана заметка (окна нумеруются с 0
+    /// в порядке набора). Старые заметки без поля читаются как окно 0.
+    #[serde(default)]
+    pub win: usize,
     /// Время создания (ISO строка)
     pub created: String,
 }
 
-/// Получить заметки для набора
+/// Заметка -> JSON для хранения в наборе.
+fn note_json(note: &ChartNote) -> Value {
+    json!({
+        "id": note.id,
+        "text": note.text,
+        "x": note.x,
+        "y": note.y,
+        "win": note.win,
+        "created": note.created,
+    })
+}
 
-pub fn get_notes(data: &Value, set_name: &str) -> Vec<ChartNote> {
+/// Заметка из объекта файла. Отсутствующий `win` (старые заметки) -> 0.
+fn note_from_obj(obj: &serde_json::Map<String, Value>) -> ChartNote {
+    ChartNote {
+        id: obj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        text: obj.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        x: obj.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        y: obj.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        win: obj.get("win").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        created: obj.get("created").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    }
+}
+
+/// Получить заметки набора (читает файл). Нет набора/заметок — пустой список.
+pub fn get_notes(path: &Path, set_name: &str) -> Vec<ChartNote> {
+    let _g = STORE_LOCK.lock().ok();
+    let data = load(path);
     data.get("named")
         .and_then(|n| n.get(set_name))
         .and_then(|s| s.get("notes"))
@@ -59,13 +88,7 @@ pub fn get_notes(data: &Value, set_name: &str) -> Vec<ChartNote> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|n| n.as_object())
-                .filter_map(|obj| Some(ChartNote {
-                    id: obj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    text: obj.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    x: obj.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    y: obj.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                    created: obj.get("created").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                }))
+                .map(note_from_obj)
                 .collect()
         })
         .unwrap_or_default()
@@ -75,6 +98,11 @@ pub fn get_notes(data: &Value, set_name: &str) -> Vec<ChartNote> {
 pub fn add_note(path: &Path, set_name: &str, note: &ChartNote) -> Result<(), String> {
     let _g = STORE_LOCK.lock().ok();
     let mut store = load(path);
+    // Пустое хранилище (первая заметка в первой версии файла) не должно ронять
+    // запись: создаём объект "named", если его ещё нет.
+    if !store.get("named").map(Value::is_object).unwrap_or(false) {
+        store["named"] = json!({});
+    }
     let named = store
         .get_mut("named")
         .and_then(Value::as_object_mut)
@@ -84,14 +112,12 @@ pub fn add_note(path: &Path, set_name: &str, note: &ChartNote) -> Result<(), Str
         json!({"windows": [], "active": 0, "notes": []})
     });
 
+    // Набор без поля notes (создан до появления заметок) — заводим массив.
+    if !entry.get("notes").map(Value::is_array).unwrap_or(false) {
+        entry["notes"] = json!([]);
+    }
     let notes = entry.get_mut("notes").and_then(Value::as_array_mut).ok_or("нет notes array")?;
-    notes.push(json!({
-        "id": note.id,
-        "text": note.text,
-        "x": note.x,
-        "y": note.y,
-        "created": note.created,
-    }));
+    notes.push(note_json(note));
 
     save(path, &store)?;
     Ok(())
@@ -133,13 +159,7 @@ pub fn set_notes(path: &Path, set_name: &str, notes: &[ChartNote]) -> Result<(),
 
     let mut notes_array = Vec::with_capacity(notes.len());
     for note in notes {
-        notes_array.push(json!({
-            "id": note.id,
-            "text": note.text,
-            "x": note.x,
-            "y": note.y,
-            "created": note.created,
-        }));
+        notes_array.push(note_json(note));
     }
 
     if let Some(entry) = named.get_mut(set_name) {
@@ -152,18 +172,60 @@ pub fn set_notes(path: &Path, set_name: &str, notes: &[ChartNote]) -> Result<(),
     Ok(())
 }
 
-/// Добавить заметку (удобная обертка)
-pub fn insert_note(path: &Path, set_name: &str, text: &str, x: f64, y: f64) -> Result<ChartNote, String> {
-    let note_id = format!("note_{}", std::sync::atomic::AtomicU64::new(0).load(Ordering::Relaxed));
+/// Последовательный счётчик для уникальности id заметок. Сам по себе он
+/// обнуляется при рестарте процесса, поэтому к нему добавляем наносекунды
+/// метки создания: коллизии между заметками разных запусков исключены.
+static NOTE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Уникальный id заметки: наносекунды текущего момента + локальный счётчик.
+fn new_note_id() -> String {
+    let seq = NOTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = chrono::Local::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| chrono::Local::now().timestamp_millis() * 1_000_000);
+    format!("note_{nanos:x}_{seq:x}")
+}
+
+/// Добавить заметку (удобная обертка): генерирует id/created и пишет в набор.
+/// `win` — индекс окна графика, к которому относится заметка.
+pub fn insert_note(path: &Path, set_name: &str, text: &str, x: f64, y: f64, win: usize) -> Result<ChartNote, String> {
     let note = ChartNote {
-        id: note_id,
+        id: new_note_id(),
         text: text.to_string(),
         x,
         y,
+        win,
         created: chrono::Local::now().to_rfc3339(),
     };
     add_note(path, set_name, &note)?;
     Ok(note)
+}
+
+/// Обновить текст заметки по id. false — заметки с таким id нет.
+pub fn update_note(path: &Path, set_name: &str, note_id: &str, text: &str) -> Result<bool, String> {
+    let _g = STORE_LOCK.lock().ok();
+    let mut store = load(path);
+    let named = store
+        .get_mut("named")
+        .and_then(Value::as_object_mut)
+        .ok_or("нет named")?;
+    let notes = named
+        .get_mut(set_name)
+        .and_then(|e| e.get_mut("notes"))
+        .and_then(Value::as_array_mut)
+        .ok_or("нет notes array")?;
+    let mut updated = false;
+    for n in notes.iter_mut() {
+        if n.get("id").and_then(Value::as_str) == Some(note_id) {
+            n["text"] = Value::String(text.to_string());
+            updated = true;
+            break;
+        }
+    }
+    if updated {
+        save(path, &store)?;
+    }
+    Ok(updated)
 }
 
 /// Запись/чтение идут read-modify-write, поэтому их надо сериализовать:
@@ -348,7 +410,17 @@ pub fn put(path: &Path, name: &str, data: &Value) -> Result<Value, String> {
     let name = clean_name(name)?;
     let _g = STORE_LOCK.lock().ok();
     let mut store = load(path);
-    store["named"][&name] = clean.clone();
+    // Заметки живут в записи набора, но sanitize() их не знает (он про
+    // сигналы). Перезапись «💾 Сохранить набор» не должна их теряет:
+    // переносим существующие notes в новое состояние.
+    let existing_notes = store
+        .get("named")
+        .and_then(|n| n.get(&name))
+        .and_then(|s| s.get("notes"))
+        .cloned();
+    let mut entry = clean.clone();
+    entry["notes"] = existing_notes.unwrap_or_else(|| json!([]));
+    store["named"][&name] = entry;
     // Старое автосохранилище вычищаем при первой записи — оно больше не нужно.
     if let Some(obj) = store.as_object_mut() {
         obj.remove(LAST_KEY);
@@ -444,6 +516,38 @@ mod tests {
         // Пустое имя зарезервировано, управляющие символы — ошибка.
         assert!(clean_name("   ").is_err());
         assert!(clean_name("a\u{1}b").is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn notes_round_trip_and_survive_preset_put() {
+        let path = tmp_file("notes");
+        let _ = std::fs::remove_file(&path);
+        assert!(get_notes(&path, "Набор").is_empty(), "набора нет — заметок нет");
+
+        let n1 = insert_note(&path, "Набор", "первая", 100.0, 10.0, 0).unwrap();
+        let n2 = insert_note(&path, "Набор", "вторая", 200.0, 20.0, 1).unwrap();
+        assert_ne!(n1.id, n2.id, "id заметок уникальны (регрессия: был всегда note_0)");
+        assert_eq!(get_notes(&path, "Набор").len(), 2);
+        let loaded = get_notes(&path, "Набор");
+        assert_eq!(loaded.iter().find(|n| n.id == n2.id).unwrap().win, 1, "win сохранён");
+
+        // «💾 Сохранить набор» (put) не должен затираеть заметки.
+        put(&path, "Набор", &json!({"windows": [[1, 2]], "active": 0})).unwrap();
+        assert_eq!(get_notes(&path, "Набор").len(), 2, "put сохранил notes");
+
+        // Обновление текста по id; чужого id — false.
+        assert!(update_note(&path, "Набор", &n1.id, "изменена").unwrap());
+        let notes = get_notes(&path, "Набор");
+        assert!(notes.iter().any(|n| n.id == n1.id && n.text == "изменена"));
+        assert!(!update_note(&path, "Набор", "нет_такого", "x").unwrap());
+
+        // Удаление по id убирает ровно одну заметку.
+        assert_eq!(remove_note(&path, "Набор", &n2.id).unwrap(), 1);
+        let notes = get_notes(&path, "Набор");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].id, n1.id);
+
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

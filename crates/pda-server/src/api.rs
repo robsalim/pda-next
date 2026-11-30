@@ -861,6 +861,103 @@ pub async fn delete_chart_preset(
     }
 }
 
+// ------------------------------------------------------- заметки на графике
+//
+// Заметки живут внутри именованного набора (поле notes) и привязаны к точке
+// графика: x — время (epoch-сек), y — значение. Хранение и операции — в
+// charts_preset; здесь только разбор запроса и ответы.
+
+/// Максимальная длина текста заметки (символов).
+const MAX_NOTE_LEN: usize = 1000;
+
+fn check_note_text(text: &str) -> ApiResult<&str> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err(ApiError("пустой текст заметки".into()));
+    }
+    if t.chars().count() > MAX_NOTE_LEN {
+        return Err(ApiError(format!("заметка длиннее {MAX_NOTE_LEN} символов")));
+    }
+    Ok(t)
+}
+
+#[derive(serde::Deserialize)]
+pub struct NoteSetQuery {
+    pub set: String,
+}
+
+/// Заметки набора ( /api/charts/notes?set= ).
+pub async fn chart_notes(
+    State(core): State<Arc<AppCore>>,
+    Query(q): Query<NoteSetQuery>,
+) -> ApiResult<Json<Value>> {
+    let notes = charts_preset::get_notes(&presets_file(&core), &q.set);
+    let notes = serde_json::to_value(&notes).map_err(|e| ApiError(e.to_string()))?;
+    Ok(Json(json!({ "notes": notes })))
+}
+
+#[derive(serde::Deserialize)]
+pub struct AddNoteBody {
+    pub set: String,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    /// Индекс окна графика, к которому относится заметка (по умолчанию 0).
+    #[serde(default)]
+    pub win: usize,
+}
+
+/// Добавить заметку ( /api/charts/notes ). Возвращает созданную заметку.
+pub async fn add_chart_note(
+    State(core): State<Arc<AppCore>>,
+    Json(b): Json<AddNoteBody>,
+) -> ApiResult<Json<Value>> {
+    let text = check_note_text(&b.text)?;
+    match charts_preset::insert_note(&presets_file(&core), &b.set, text, b.x, b.y, b.win) {
+        Ok(note) => {
+            let v = serde_json::to_value(&note).map_err(|e| ApiError(e.to_string()))?;
+            Ok(Json(v))
+        }
+        Err(e) => Err(ApiError(format!("Не сохранить заметку: {e}"))),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct UpdateNoteBody {
+    pub set: String,
+    pub id: String,
+    pub text: String,
+}
+
+/// Изменить текст заметки ( /api/charts/notes/update ).
+pub async fn update_chart_note(
+    State(core): State<Arc<AppCore>>,
+    Json(b): Json<UpdateNoteBody>,
+) -> ApiResult<Json<Value>> {
+    let text = check_note_text(&b.text)?;
+    match charts_preset::update_note(&presets_file(&core), &b.set, &b.id, text) {
+        Ok(updated) => Ok(Json(json!({ "ok": true, "updated": updated }))),
+        Err(e) => Err(ApiError(format!("Не обновить заметку: {e}"))),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct DeleteNoteBody {
+    pub set: String,
+    pub id: String,
+}
+
+/// Удалить заметку ( /api/charts/notes/delete ).
+pub async fn delete_chart_note(
+    State(core): State<Arc<AppCore>>,
+    Json(b): Json<DeleteNoteBody>,
+) -> ApiResult<Json<Value>> {
+    match charts_preset::remove_note(&presets_file(&core), &b.set, &b.id) {
+        Ok(removed) => Ok(Json(json!({ "ok": true, "removed": removed }))),
+        Err(e) => Err(ApiError(format!("Не удалить заметку: {e}"))),
+    }
+}
+
 // ---------------------------------------------------------------- IO: подключения
 
 pub async fn connections(State(core): State<Arc<AppCore>>) -> ApiResult<Json<Value>> {
@@ -2073,6 +2170,9 @@ pub fn router(core: Arc<AppCore>) -> Router {
         .route("/charts/presets", get(chart_presets))
         .route("/charts/presets/save", post(save_chart_preset))
         .route("/charts/presets/delete", post(delete_chart_preset))
+        .route("/charts/notes", get(chart_notes).post(add_chart_note))
+        .route("/charts/notes/update", post(update_chart_note))
+        .route("/charts/notes/delete", post(delete_chart_note))
         .route("/connections", get(connections).post(add_connection))
         .route(
             "/connections/:id",
