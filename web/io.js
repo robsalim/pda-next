@@ -212,11 +212,12 @@ function ioSelectGroup(g) {
 }
 
 // ------------------------------------------------------------------ таблица
-const IO_COLS = ['ID', 'Name', 'Группа', 'Address', 'Type', 'Scale', 'Offset', 'Unit', 'Value', 'Time'];
+const IO_COLS = ['ID', 'Name', 'Группа', 'Address', 'Type', 'Scale', 'Offset', 'Unit', 'Max запись (мс)', 'Мёртвая зона', 'Value', 'Time'];
 // Маппинг названия колонки → поле тега (null = не в теге, а в liveRows)
 const COL_FIELD = {
     'ID': 'id', 'Name': 'name', 'Группа': 'group_name', 'Address': 'address_str',
     'Type': 'data_type', 'Scale': 'scale', 'Offset': 'offset_val', 'Unit': 'unit',
+    'Max запись (мс)': 'log_interval_ms', 'Мёртвая зона': 'deadband',
     'Value': null, 'Time': null,
 };
 let ioSortCol = null, ioSortDir = 1;
@@ -309,6 +310,7 @@ function ioRenderTags() {
             <td>${escHtml(t.address_str)}</td>
             <td>${escHtml(t.data_type)}</td>
             <td>${t.scale}</td><td>${t.offset_val}</td><td>${escHtml(t.unit || '')}</td>
+            <td>${t.log_interval_ms ?? 0}</td><td>${t.deadband ?? 0}</td>
             <td>${valCell}</td><td>${timeCell}</td></tr>`;
     }
     html += `</tbody>`;
@@ -1030,8 +1032,8 @@ function csvSplit(sample) { return sample.includes(';') ? ';' : ','; }
 
 function ioExportCsv() {
     if (!ioSelConn) return ioStatusLine('Сначала выберите модуль', true);
-    const lines = [['Name', 'Group', 'Address', 'Type', 'Scale', 'Offset', 'Unit', 'LogIntervalMs'].join(';')];
-    for (const t of ioTags) lines.push([t.name, t.group_name || 'Общие', t.address_str, t.data_type, t.scale, t.offset_val, t.unit || '', t.log_interval_ms ?? 0].map(csvCell).join(';'));
+const lines = [['Name', 'Group', 'Address', 'Type', 'Scale', 'Offset', 'Unit', 'LogIntervalMs', 'Deadband'].join(';')];
+    for (const t of ioTags) lines.push([t.name, t.group_name || 'Общие', t.address_str, t.data_type, t.scale, t.offset_val, t.unit || '', t.log_interval_ms ?? 0, t.deadband ?? 0].map(csvCell).join(';'));
     const conn = ioConns.find(c => c.id === ioSelConn);
     // BOM нужен Excel: иначе кириллица в CSV откроется «кракозябрами».
     ioExportFile(ioSafeFileName(conn.name + '_tags', 'csv'), '\ufeff' + lines.join('\r\n'))
@@ -1043,6 +1045,12 @@ function csvCell(v) { v = String(v ?? ''); return /[;"]/.test(v) ? '"' + v.repla
 function parseLogInterval(s) {
     const n = Number(String(s).replace(',', '.'));
     return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+}
+// Мёртвая зона из CSV: пустое/некорректное значение = 0. Запятая как
+// десятичный разделитель — частая история в русском Excel.
+function parseDeadband(s) {
+    const n = Number(String(s).replace(',', '.'));
+    return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 async function ioImportCsv(file) {
@@ -1056,7 +1064,8 @@ async function ioImportCsv(file) {
         const idxLoose = (parts) => header.findIndex(h => parts.some(p => h.includes(p)));
         const col = { name: idx(['name']), group: idx(['group', 'группа']), addr: idx(['address', 'адрес']),
             type: idx(['type', 'тип']), scale: idx(['scale', 'масштаб']), off: idx(['offset', 'смещение']), unit: idx(['unit', 'ед']),
-            log: idxLoose(['loginterval', 'log_interval', 'interval', 'период']) };
+            log: idxLoose(['loginterval', 'log_interval', 'interval', 'период']),
+            dead: idxLoose(['deadband', 'мёртв', 'мертв']) };
         const existing = Object.fromEntries(ioTags.map(t => [t.name, t]));
         let n = 0;
         for (const r of rows) {
@@ -1066,8 +1075,12 @@ async function ioImportCsv(file) {
                 address_str: get(col.addr) || '0', data_type: get(col.type) || 'FLOAT',
                 scale: Number(get(col.scale)) || 1.0, offset_val: Number(get(col.off)) || 0.0,
                 unit: get(col.unit), group_name: get(col.group) || 'Общие',
-                // Период записи из CSV; без колонки/пустое — 0 (только по изменению)
-                log_interval_ms: parseLogInterval(get(col.log)), deadband: existing[name] ? existing[name].deadband ?? 0.0 : 0.0 };
+                // Период записи из CSV; без колонки/пустое — 0 (только по изменению).
+                // Мёртвая зона: колонки нет (старый CSV) — оставляем уже сохранённое,
+                // иначе импорт обнулил бы настроенный порог.
+                log_interval_ms: parseLogInterval(get(col.log)),
+                deadband: col.dead >= 0 ? parseDeadband(get(col.dead))
+                                        : (existing[name] ? existing[name].deadband ?? 0.0 : 0.0) };
             if (existing[name]) await apiPut(`/api/tags/${body.id}`, body);
             else await apiPost('/api/tags', body);
             n++;
