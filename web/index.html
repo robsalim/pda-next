@@ -240,12 +240,12 @@
                 <div class="io-right-head">
                     <span id="io-conn-title" class="io-conn-title">Переменные</span>
                     <div class="io-right-actions">
-                        <button class="btn-action" onclick="ioAddTag()">➕ Переменная</button>
-                        <button class="btn-violet" onclick="ioEditTag()">✏ Изменить</button>
-                        <button class="btn-add" onclick="ioCopyTag()" title="Дублировать выбранную переменную со сдвигом имени и адреса">⎘ Копировать</button>
-                        <button class="btn-del" onclick="ioDelTags()">✕ Удалить</button>
-                        <button class="btn-teal" onclick="ioExportCsv()">📤 CSV</button>
-                        <button class="btn-violet" onclick="document.getElementById('io-csv-file').click()">📥 CSV</button>
+                        <button class="btn-action" onclick="ioAddTag()" title="Создать новую переменную в выбранном модуле">➕ Переменная</button>
+                        <button class="btn-violet" onclick="ioEditTag()" title="Редактировать выбранную переменную (или двойной клик по строке)">✏ Изменить</button>
+                        <button class="btn-add" onclick="ioCopyTag()" title="Дублировать выбранную переменную со сдвигом имени и адреса следующего элемента (HR100→HR102 для FLOAT, DB1.DBW4→DB1.DBW6, бит M3.4→M3.5)">⎘ Копировать</button>
+                        <button class="btn-del" onclick="ioDelTags()" title="Удалить отмеченные галочками переменные (или выбранную, если галочек нет)">✕ Удалить</button>
+                        <button class="btn-teal" onclick="ioExportCsv()" title="Скачать CSV всех переменных модуля: Name;Group;Address;Type;Scale;Offset;Unit;LogIntervalMs;Deadband">📤 CSV</button>
+                        <button class="btn-violet" onclick="document.getElementById('io-csv-file').click()" title="Загрузить переменные из CSV (обновляет существующие по имени, создаёт отсутствующие)">📥 CSV</button>
                         <input type="file" id="io-csv-file" accept=".csv" style="display:none" onchange="ioImportCsv(this.files[0])">
                     </div>
                 </div>
