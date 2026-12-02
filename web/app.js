@@ -92,8 +92,12 @@ function themeColors() {
     };
 }
 function updateThemeButton() {
+    // Кнопка-иконка без подписи (как 🖥️/🌙 в m.html): только глиф текущего
+    // состояния, пояснение — в title.
     const light = document.body.classList.contains('light');
-    document.getElementById('btn-theme').innerText = light ? '🌙 Тёмная' : '☀️ Светлая';
+    const b = document.getElementById('btn-theme');
+    b.innerText = light ? '☀️' : '🌙';
+    b.title = light ? 'Светлая тема — включить тёмную' : 'Тёмная тема — включить светлую';
 }
 // Нативная шапка окна (WebView2 в pda-desktop) рисуется Windows и сама про
 // тему страницы ничего не знает — иначе над тёмным интерфейсом остаётся
@@ -113,6 +117,15 @@ function toggleTheme() {
     chartWindows.forEach(w => rebuildChartWindow(w, false));
     if (bitsChart) reloadBits(false);
     refreshHeaderCursors();
+}
+
+// Ручной переход на мобильную мини-версию. Тот же обходной путь, что
+// index.html?mobile=1 (см. шапку index.html): pda_mode=mobile запоминается,
+// поэтому автоопределение по тач-экрану больше не нужен. Обратный путь —
+// кнопка 🖥️ в m.html.
+function switchToMobile() {
+    try { localStorage.setItem('pda_mode', 'mobile'); } catch (e) { /* старый браузер */ }
+    location.replace('m.html');
 }
 
 function initDateTimeInputs() {

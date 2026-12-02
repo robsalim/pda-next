@@ -7,7 +7,8 @@
     // Тач-устройство с узким экраном — на мобильную мини-версию (m.html).
     // Обход для ручного выбора: index.html?desktop=1, m.html?desktop=1
     // (в m.html для этого есть кнопка 🖥️); обратный принудительный переход:
-    // index.html?mobile=1. Выбор запоминается.
+    // index.html?mobile=1 (в десктопной шапке для этого есть кнопка со значком
+    // телефона). Выбор запоминается.
     (function () {
         try {
             var q = new URLSearchParams(location.search);
@@ -46,7 +47,8 @@
                 <span class="c-x2" id="lbl-x2">X2: —</span>
                 <span class="c-dt" id="lbl-dt">ΔT: —</span>
             </div>
-            <button id="btn-theme" class="theme-btn" onclick="toggleTheme()">🌙 Тёмная</button>
+            <button id="btn-mobile" class="icon-btn" onclick="switchToMobile()" title="Мобильная мини-версия: один график на весь экран, список сигналов в выдвижной панели" aria-label="Мобильная версия"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><rect x="4.2" y="1.2" width="7.6" height="13.6" rx="1.6"/><line x1="6.8" y1="12.2" x2="9.2" y2="12.2"/></svg></button>
+            <button id="btn-theme" class="icon-btn" onclick="toggleTheme()" title="Тёмная/светлая тема">🌙</button>
         </div>
     </header>
 

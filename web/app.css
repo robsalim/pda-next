@@ -62,6 +62,11 @@ header { background: var(--panel); border-bottom: 1px solid var(--border); displ
 .tab-btn.active { color: var(--text-strong); border-bottom: 2px solid var(--accent); background: var(--input); }
 .theme-btn { background: var(--input); border: 1px solid var(--border-input); color: var(--text); font-size: 12px; font-weight: bold; padding: 6px 12px; border-radius: 4px; cursor: pointer; }
 .theme-btn:hover { background: var(--hover); border-color: var(--accent); }
+/* Кнопки-иконки в шапке (режим, тема) — только глиф/SVG без подписи, как в m.html.
+   Иконка-картинка (📱/🖥️) в Windows рисуется цветным пиктограммным шрифтом и
+   выглядит громоздко, поэтому режим сделан контурным SVG на currentColor. */
+.icon-btn { background: var(--input); border: 1px solid var(--border-input); color: var(--text); font-size: 15px; line-height: 1; width: 32px; height: 28px; padding: 0; border-radius: 4px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.icon-btn:hover { background: var(--hover); border-color: var(--accent); }
 .cursor-info { display: flex; align-items: center; gap: 14px; background: var(--bg); padding: 4px 12px; border-radius: 4px; border: 1px solid var(--border-mut); font-size: 12px; font-weight: bold; }
 .c-x1 { color: var(--x1); } .c-x2 { color: var(--x2); } .c-dt { color: var(--dt); }
 
