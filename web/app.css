@@ -234,7 +234,7 @@ table.io-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .db-row label { flex: 0 0 260px; color: var(--text); font-weight: bold; }
 .db-row input, .db-row select { flex: 1; }
 .db-sqlite-box { flex: 1; display: flex; gap: 8px; }
-.db-retention { flex: 1; display: flex; gap: 8px; max-width: 220px; }
+.db-retention { flex: 1; display: flex; flex-wrap: wrap; gap: 8px; max-width: 460px; }
 .db-btns { display: flex; gap: 10px; margin: 14px 0; flex-wrap: wrap; }
 .db-status-line { font-size: 13px; font-weight: bold; color: var(--hint); margin-bottom: 10px; }
 .db-status-line.ok { color: var(--ok); } .db-status-line.error { color: var(--error); } .db-status-line.warn { color: var(--warn); }

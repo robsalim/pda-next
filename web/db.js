@@ -75,6 +75,15 @@ function fmtDbSize(bytes) {
     return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
 }
 
+/// Время последней чистки из RFC3339-строки backend'а в локальный «дд.мм.гггг чч:мм:сс».
+function fmtDbTime(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return '—';
+    const pad = n => String(n).padStart(2, '0');
+    return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ` +
+        `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 async function dbTest() {
     dbSetStatus('Тестирование соединения...', 'warn');
     try {
@@ -106,8 +115,32 @@ async function dbSwitch() {
 
 async function dbApplyRetention() {
     const days = Number(document.getElementById('db-retention').value);
-    try { await apiPost('/api/retention', { days }); dbSetStatus(`🟢 Глубина хранения: ${days} сут`, 'ok'); }
+    dbSetStatus('Применение глубины хранения и чистка...', 'warn');
+    try {
+        const r = await apiPost('/api/retention', { days });
+        dbSetStatus(dbPurgeSummary(`Глубина хранения: ${days} сут`, r), r.ok ? 'ok' : 'error');
+    }
     catch (e) { dbSetStatus('🔴 Не удалось применить глубину хранения: ' + e.message, 'error'); }
+}
+
+// Отдельная кнопка: чистка на ТЕКУЩЕЙ глубине без её изменения.
+async function dbPurgeNow() {
+    dbSetStatus('Очистка старых данных...', 'warn');
+    try {
+        const r = await apiPost('/api/purge_now', {});
+        dbSetStatus(dbPurgeSummary('Чистка', r), r.ok ? 'ok' : 'error');
+    }
+    catch (e) { dbSetStatus('🔴 Ошибка чистки: ' + e.message, 'error'); }
+}
+
+// Собирает человекочитаемую строку результата чистки из ответа API:
+// сколько строк удалено и (если есть) текст ошибки. removed=0 при ok —
+// это «нечего удалять», а не сбой.
+function dbPurgeSummary(prefix, r) {
+    if (!r) return '🟢 ' + prefix;
+    if (r.error) return `🔴 ${prefix}: ${r.error}`;
+    const n = Number(r.removed) || 0;
+    return `🟢 ${prefix}: удалено ${n.toLocaleString('ru-RU')} строк`;
 }
 
 // ------------------------------------------------------------------ панель статуса
@@ -155,6 +188,8 @@ async function dbRefreshPanel() {
     let line = `Журнал: в очереди ${j.queued ?? 0} · записано ${j.written ?? 0} пачками ${j.batches ?? 0} · ` +
         `потеряно ${j.dropped ?? 0} · ошибок записи ${j.errors ?? 0}`;
     if (j.last_error) line += ' | ' + String(j.last_error).slice(0, 80);
+    // Когда была последняя чистка истории (retention). null — ещё не срабатывала.
+    if (j.last_purge) line += ' | чистка: ' + fmtDbTime(j.last_purge);
     const bad = (j.dropped ?? 0) > 0 || (j.errors ?? 0) > 0;
     document.getElementById('db-p-journal').innerHTML = `<span class="${bad ? 'st-warn' : ''}">${escHtml(line)}</span>`;
 
