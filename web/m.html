@@ -48,23 +48,42 @@
         .dot.ok { background: #3fbf6f; } .dot.err { background: #e05252; }
         .spacer { flex: 1; }
 
-        /* Строка выбранного сигнала: имя, текущее значение, крестик сброса. */
+        /* Строка выбранных сигналов: чипы с именем и значением. */
         #sig-row {
-            display: flex; align-items: center; gap: 8px; padding: 4px 12px;
-            font-size: 14px; color: var(--text-faint); min-height: 30px;
+            display: flex; align-items: center; gap: 6px; padding: 4px 12px;
+            font-size: 13px; color: var(--text-faint); min-height: 32px;
             border-bottom: 1px solid var(--border);
+            overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap;
         }
-        #sig-name { color: var(--text-strong); font-weight: 600;
-                    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        #sig-value { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 700; }
-        #sig-clear { display: none; min-height: 28px; padding: 2px 8px; }
+        #sig-row::-webkit-scrollbar { display: none; }
+        #sig-empty { white-space: nowrap; color: var(--text-faint); }
+        .chip {
+            display: inline-flex; align-items: center; gap: 4px; flex: none;
+            padding: 2px 8px; border-radius: 10px; font-size: 12px; line-height: 1.4;
+            background: var(--panel); border: 1px solid var(--border); max-width: 140px;
+        }
+        .chip-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+        .chip-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                     color: var(--text-strong); font-weight: 600; }
+        .chip-val { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 700; white-space: nowrap; }
+        .chip-x { cursor: pointer; opacity: .5; font-size: 14px; line-height: 1; flex: none;
+                  padding: 0 2px; touch-action: manipulation; }
+        .chip-x:active { opacity: 1; }
+        #sig-time { font-size: 12px; white-space: nowrap; flex: none; }
 
         main { flex: 1; min-height: 0; position: relative; }
-        #chart { position: absolute; inset: 4px 2px 2px 2px; }
+        #chart { position: absolute; inset: 4px 2px 2px 2px; touch-action: pan-y; }
         #empty-hint {
             position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-            color: var(--text-faint); text-align: center; padding: 24px;
+            color: var(--text-faint); text-align: center; padding: 24px; pointer-events: none;
         }
+        #pan-hint {
+            position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%);
+            font-size: 12px; color: var(--text-faint); opacity: 0; transition: opacity .2s;
+            pointer-events: auto; white-space: nowrap; padding: 4px 10px;
+            background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+        }
+        #pan-hint.show { opacity: 1; }
 
         .bottom {
             display: flex; gap: 6px; padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
@@ -103,6 +122,17 @@
         .t-row.sel { background: var(--panel); box-shadow: inset 3px 0 0 var(--accent); }
         .t-name { color: var(--text-strong); font-weight: 600; }
         .t-meta { font-size: 12px; color: var(--text-faint); }
+        .t-order { font-size: 10px; color: var(--text-faint); position: absolute; right: 10px; top: 8px; }
+
+        /* Toast-уведомление (лимит сигналов и пр.) */
+        #toast {
+            position: fixed; bottom: calc(80px + env(safe-area-inset-bottom)); left: 50%;
+            transform: translateX(-50%) translateY(20px); opacity: 0;
+            background: var(--panel); color: var(--text); border: 1px solid var(--border);
+            border-radius: 8px; padding: 8px 16px; font-size: 13px; white-space: nowrap;
+            transition: opacity .2s, transform .2s; pointer-events: none; z-index: 20;
+        }
+        #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
         /* uPlot под нашу тему */
         .u-wrap { background: transparent; }
@@ -121,16 +151,16 @@
     </header>
 
     <div id="sig-row">
-        <span id="sig-name">Сигнал не выбран</span>
-        <span id="sig-value"></span>
+        <span id="sig-empty">Нет сигналов</span>
+        <span id="chips"></span>
         <span class="spacer"></span>
-        <span id="sig-time" style="font-size:12px"></span>
-        <button id="sig-clear" title="Убрать сигнал">✕</button>
+        <span id="sig-time"></span>
     </div>
 
     <main>
         <div id="chart"></div>
         <div id="empty-hint">Нажмите ☰ и выберите сигнал</div>
+        <div id="pan-hint">⟳ Обновить данные</div>
     </main>
 
     <div class="bottom">
@@ -147,6 +177,7 @@
     </div>
 
     <div id="backdrop"></div>
+    <div id="toast"></div>
     <nav id="drawer">
         <div id="drawer-head">
             <input id="search" type="search" placeholder="Поиск сигнала…" autocomplete="off">
@@ -164,17 +195,33 @@
             location.replace('index.html');
         }
     } catch (e) { /* старый браузер */ }
+
+    const MAX_TAGS = 5;
+    const COLORS = ['#667EEA', '#FF6384', '#4BC0C0', '#FF9F40', '#9966FF'];
+
     // ------------------------------------------------ состояние (в localStorage)
     const store = {
-        get tagId() { const v = localStorage.getItem('m.tag'); return v ? +v : null; },
-        set tagId(v) { v == null ? localStorage.removeItem('m.tag') : localStorage.setItem('m.tag', String(v)); },
+        get tagIds() {
+            try { return JSON.parse(localStorage.getItem('m.tags') || '[]'); }
+            catch (e) { return []; }
+        },
+        set tagIds(v) {
+            if (!v || v.length === 0) localStorage.removeItem('m.tags');
+            else localStorage.setItem('m.tags', JSON.stringify(v.slice(0, MAX_TAGS)));
+        },
         get span() { return localStorage.getItem('m.span') || '15 мин'; },
         set span(v) { localStorage.setItem('m.span', v); },
     };
+
     let allTags = [];
     let paused = false;
-    let ch = null;          // uPlot
-    let lastVal = null;     // для подписи текущего значения
+    let ch = null;              // uPlot instance
+    let lastVals = new Map();   // tagId → value (latest)
+    let noData = false;         // ни у одного выбранного нет точек в окне
+    let followLive = true;      // автоследить за текущим временем
+    let visibleRange = null;    // [t0, t1] когда НЕ followLive (панорамирование)
+    let dataT0 = null;          // границы загруженных данных (для подсказки)
+    let dataT1 = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -183,17 +230,14 @@
         document.body.classList.toggle('light', light);
         $('theme-btn').textContent = light ? '☀️' : '🌙';
         document.querySelector('meta[name=theme-color]').content = light ? '#f4f6f9' : '#12161c';
-        localStorage.setItem('pda_web_theme', light ? 'light' : 'dark'); // общий ключ с desktop
-        makeChart(); // uPlot читает цвета при создании — пересоздаём
-        if (store.tagId) refresh();
+        localStorage.setItem('pda_web_theme', light ? 'light' : 'dark');
+        makeChart();
+        refresh();
     }
     applyTheme(localStorage.getItem('pda_web_theme') === 'light'
         || (!localStorage.getItem('pda_web_theme')
             && matchMedia('(prefers-color-scheme: light)').matches));
     $('theme-btn').onclick = () => applyTheme(!document.body.classList.contains('light'));
-    // Кнопка «на десктоп»: тот же обходной путь, что m.html?desktop=1 (см.
-    // начало скрипта) — pda_mode=desktop запоминается, index.html больше
-    // не редиректит обратно.
     $('desk-btn').onclick = () => location.replace('m.html?desktop=1');
 
     // ------------------------------------------------ график
@@ -202,6 +246,20 @@
         if (ch) { ch.destroy(); ch = null; }
         const el = $('chart');
         el.innerHTML = '';
+        const ids = store.tagIds;
+        const series = [{ label: '' }];
+        for (let i = 0; i < Math.max(ids.length, 1); i++) {
+            const tag = allTags.find(t => t.id === ids[i]);
+            series.push({
+                label: tag ? tag.name : '',
+                stroke: COLORS[i % COLORS.length],
+                width: 2,
+                // Ступенька с удержанием (как на десктопе): сервер отдаёт
+                // равномерную бакет-сетку с null вне точек — stepped держит
+                // значение до следующей точки, поэтому линия не рвётся на null.
+                paths: uPlot.paths.stepped({ align: 1 }),
+            });
+        }
         ch = new uPlot({
             width: el.clientWidth, height: el.clientHeight,
             padding: [6, 6, 4, 4],
@@ -211,11 +269,7 @@
                       .toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) : '') },
                 { stroke: cssVar('--text-faint'), grid: { stroke: cssVar('--grid'), width: 1 }, size: 44 },
             ],
-            // ВАЖНО: цвет и ширина — на ВТОРОЙ серии. series[0] — это ось
-            // времени, линия из неё никогда не рисуется, а серия без stroke в
-            // uPlot 1.6 даётся null: путь строится, но рисовать его нечем, и
-            // график выглядит пустым при живых данных.
-            series: [{ label: '' }, { stroke: cssVar('--accent'), width: 2 }],
+            series,
             cursor: { points: { show: false }, drag: { x: false, y: false } },
             select: { show: false },
             scales: { x: { time: true }, y: { auto: true } },
@@ -230,23 +284,175 @@
         refresh();
     }, 250));
 
+    // ------------------------------------------------ Панорамирование свайпом
+    (function setupPan() {
+        const chartEl = $('chart');
+        let startX = 0, scaleMin = 0, scaleMax = 0, isPanning = false;
+
+        chartEl.addEventListener('touchstart', (e) => {
+            if (e.touches.length !== 1) return;
+            startX = e.touches[0].clientX;
+            const sc = ch.scales.x;
+            scaleMin = sc.min;
+            scaleMax = sc.max;
+            isPanning = false;
+        }, { passive: true });
+
+        chartEl.addEventListener('touchmove', (e) => {
+            if (e.touches.length !== 1) return;
+            const dx = e.touches[0].clientX - startX;
+            if (!isPanning) {
+                if (Math.abs(dx) < 8) return; // dead zone
+                isPanning = true;
+            }
+            e.preventDefault();
+            const w = ch.bbox.width;
+            if (w <= 0) return;
+            const dt = -(dx / w) * (scaleMax - scaleMin);
+            ch.setScale('x', { min: scaleMin + dt, max: scaleMax + dt });
+        }, { passive: false });
+
+        chartEl.addEventListener('touchend', () => {
+            if (!isPanning) return;
+            isPanning = false;
+            const sc = ch.scales.x;
+            const mid = (sc.min + sc.max) / 2;
+            // Если пользователь свайпнул к «сейчас» — возвращаемся в live-режим.
+            const nowSec = Date.now() / 1000;
+            if (mid > nowSec - 30) {
+                followLive = true;
+                visibleRange = null;
+                $('pan-hint').classList.remove('show');
+            } else {
+                followLive = false;
+                visibleRange = [sc.min, sc.max];
+                updatePanHint(sc.min, sc.max);
+            }
+        });
+    })();
+
+    function updatePanHint(lo, hi) {
+        if (dataT1 == null) return;
+        // Пользователь панорамирует левее загруженных данных — показать подсказку.
+        const hint = $('pan-hint');
+        if (lo < dataT0 - 60 || hi > dataT1 + 60) {
+            hint.classList.add('show');
+        } else {
+            hint.classList.remove('show');
+        }
+    }
+
+    $('pan-hint').style.pointerEvents = 'none';
+    $('pan-hint').addEventListener('click', () => {
+        if (followLive) return;
+        $('pan-hint').classList.remove('show');
+        refresh(); // повторный запрос — refresh() использует visibleRange
+    });
+
     // ------------------------------------------------ данные
-    let noData = false; // у выбранного сигнала нет точек в текущем окне
     async function refresh() {
-        if (store.tagId == null) { ch.setData([[], []]); paint(); return; }
+        const ids = store.tagIds;
+        if (ids.length === 0) {
+            ch.setData([[], []]);
+            noData = false;
+            lastVals.clear();
+            paint();
+            return;
+        }
+        // Пересобираем серии если число тегов изменилось после makeChart.
+        rebuildSeriesIfNeeded();
+
         try {
-            const r = await fetch(`/api/series?tags=${store.tagId}&span=${encodeURIComponent(store.span)}`);
+            const now = Date.now() / 1000;
+            const spanSec = parseSpan(store.span);
+            let t0, t1;
+            if (followLive) {
+                t0 = now - spanSec;
+                t1 = now;
+            } else if (visibleRange) {
+                t0 = visibleRange[0];
+                t1 = visibleRange[1];
+            } else {
+                t0 = now - spanSec;
+                t1 = now;
+            }
+            const url = `/api/series?tags=${encodeURIComponent(ids.join(','))}&t0=${t0.toFixed(3)}&t1=${t1.toFixed(3)}`;
+            const r = await fetch(url);
             const j = await r.json();
-            const s = (j.series || [])[0];
-            const n = s ? s.times.length : 0;
-            noData = n === 0;
+            const byTag = new Map();
+            for (const s of (j.series || [])) byTag.set(s.tag_id, s);
+
+            // API гарантирует единую временную сетку побакетно (бэкенд:
+            // "временные сетки в пределах одного ответа обязаны совпадать
+            // побакетно"). Берём times из первого непустого ряда, values как есть.
+            // В ряду точки вне данных идут как null — наличие сигнала определяем
+            // по первому НЕ-null значению, а не по длине массива.
+            let times = null;
+            const valArrays = [];
+            let anyPoints = false;
+            for (const id of ids) {
+                const s = byTag.get(id);
+                const hasPts = s && s.times && s.times.length
+                    && s.values.some(v => v != null);
+                if (hasPts) {
+                    if (times === null) times = s.times;
+                    valArrays.push(s.values);
+                    anyPoints = true;
+                } else {
+                    // Нет точек в окне — заглушка null на всю сетку, чтобы uPlot
+                    // не порвал индексы (все ряды должны быть одной длины).
+                    const len = s && s.times ? s.times.length : 0;
+                    valArrays.push(new Array(len).fill(null));
+                    if (times === null && len) times = s.times;
+                }
+            }
+            if (!times) times = [];
+            noData = !anyPoints;
+
+            dataT0 = t0;
+            dataT1 = t1;
+
+            ch.setData([times, ...valArrays], followLive);
+            // followLive: следуем за текущим временем; иначе держим окно,
+            // в которое пользователь свайпнул (в т.ч. после пересборки серий).
+            if (followLive) {
+                ch.setScale('x', { min: t0, max: t1 });
+            } else if (visibleRange) {
+                ch.setScale('x', { min: visibleRange[0], max: visibleRange[1] });
+            }
+
+            // Последнее НЕ-null значение каждого выбранного тега (для чипов).
+            for (const id of ids) {
+                const s = byTag.get(id);
+                let last = null;
+                if (s && s.values) {
+                    for (let k = s.values.length - 1; k >= 0; k--) {
+                        if (s.values[k] != null) { last = s.values[k]; break; }
+                    }
+                }
+                if (last != null) lastVals.set(id, last);
+                else lastVals.delete(id);
+            }
             $('dot').className = 'dot ok';
-            ch.setData([s ? s.times : [], s ? s.values : []]);
-            lastVal = n ? s.values[n - 1] : null;
             paint();
         } catch (e) {
             $('dot').className = 'dot err';
         }
+    }
+
+    // Парсим строку span в секунды.
+    function parseSpan(spanStr) {
+        const map = { '5 мин': 300, '15 мин': 900, '1 час': 3600, '4 часа': 14400, '12 часов': 43200, '24 часа': 86400 };
+        return map[spanStr] || 900;
+    }
+
+    // Пересоздаём серии если количество выбранных тегов изменилось.
+    let prevTagCount = store.tagIds.length;
+    function rebuildSeriesIfNeeded() {
+        const ids = store.tagIds;
+        if (ids.length === prevTagCount) return;
+        prevTagCount = ids.length;
+        makeChart();
     }
 
     function fmtVal(v) {
@@ -256,19 +462,55 @@
     }
 
     function paint() {
-        const t = store.tagId != null ? allTags.find(x => x.id === store.tagId) : null;
-        $('sig-clear').style.display = t ? '' : 'none';
-        $('sig-name').textContent = t ? `${t.name}${t.unit ? ' [' + t.unit + ']' : ''}` : 'Сигнал не выбран';
-        $('sig-value').textContent = t && lastVal != null ? fmtVal(lastVal) : '';
-        $('sig-time').textContent = t && lastVal != null
+        const ids = store.tagIds;
+        const chips = $('chips');
+        const empty = $('sig-empty');
+
+        if (ids.length === 0) {
+            empty.style.display = '';
+            chips.innerHTML = '';
+            $('sig-time').textContent = '';
+            $('empty-hint').style.display = 'flex';
+            $('empty-hint').textContent = 'Нажмите ☰ и выберите сигнал';
+            return;
+        }
+
+        empty.style.display = 'none';
+        let html = '';
+        for (let i = 0; i < ids.length; i++) {
+            const t = allTags.find(x => x.id === ids[i]);
+            if (!t) continue;
+            const col = COLORS[i % COLORS.length];
+            const val = lastVals.get(t.id);
+            const unit = t.unit ? ' ' + esc(t.unit) : '';
+            html += `<span class="chip" title="${esc(t.name)}">`
+                + `<span class="chip-dot" style="background:${col}"></span>`
+                + `<span class="chip-name">${esc(t.name)}</span>`
+                + `<span class="chip-val">${fmtVal(val)}${unit}</span>`
+                + `<span class="chip-x" data-id="${t.id}">✕</span></span>`;
+        }
+        chips.innerHTML = html;
+
+        // Обработчики удаления чипа.
+        chips.querySelectorAll('.chip-x').forEach(btn => {
+            btn.onclick = (e) => {
+                e.stopPropagation();
+                const rid = +btn.dataset.id;
+                const list = store.tagIds.filter(x => x !== rid);
+                store.tagIds = list;
+                lastVals.delete(rid);
+                prevTagCount = -1; // форсируем пересборку серий
+                refresh();
+                renderTags();
+            };
+        });
+
+        $('sig-time').textContent = lastVals.size
             ? new Date().toLocaleTimeString('ru-RU') : '';
 
-        // Подсказка по центру: либо сигнал не выбран, либо в окне нет точек.
+        // Подсказка по центру.
         const hint = $('empty-hint');
-        if (!t) {
-            hint.style.display = 'flex';
-            hint.textContent = 'Нажмите ☰ и выберите сигнал';
-        } else if (noData) {
+        if (noData) {
             hint.style.display = 'flex';
             hint.textContent = 'Нет данных за «' + store.span + '» — выберите окно больше';
         } else {
@@ -277,16 +519,30 @@
     }
 
     // Кнопка паузы останавливает опрос, ⟳ снимает паузу и обновляет сразу.
-    setInterval(() => { if (!paused) refresh(); }, 1000); // тот же темп, что на десктопе
+    setInterval(() => { if (!paused) refresh(); }, 1000);
     $('pause-btn').onclick = () => {
         paused = !paused;
         $('pause-btn').textContent = paused ? '▶' : '⏸';
     };
-    $('fit-btn').onclick = () => { paused = false; $('pause-btn').textContent = '⏸'; refresh(); };
+    $('fit-btn').onclick = () => {
+        paused = false;
+        $('pause-btn').textContent = '⏸';
+        followLive = true;
+        visibleRange = null;
+        $('pan-hint').classList.remove('show');
+        refresh();
+    };
 
     // Окна span — кнопки снизу, выбор помнят.
     for (const b of $('spans').children) {
-        b.onclick = () => { store.span = b.dataset.span; markSpan(); refresh(); };
+        b.onclick = () => {
+            store.span = b.dataset.span;
+            markSpan();
+            followLive = true;
+            visibleRange = null;
+            $('pan-hint').classList.remove('show');
+            refresh();
+        };
     }
     function markSpan() {
         for (const b of $('spans').children) b.classList.toggle('on', b.dataset.span === store.span);
@@ -300,7 +556,6 @@
     }
     $('drawer-btn').onclick = () => { renderTags(); openDrawer(true); };
     $('backdrop').onclick = () => openDrawer(false);
-    $('sig-clear').onclick = () => { store.tagId = null; refresh(); renderTags(); };
 
     $('search').oninput = renderTags;
 
@@ -312,9 +567,10 @@
         } catch (e) { /* сервер лежит — dot покраснеет на первом же refresh */ }
     }
 
-    // Список: модуль → группа → сигналы. Тап по сигналу — выбрать, по выбранному — снять.
+    // Список: модуль → группа → сигналы. Тап добавляет/убирает сигнал.
     function renderTags() {
         const q = $('search').value.trim().toLowerCase();
+        const ids = store.tagIds;
         const list = $('tag-list');
         const match = (t) => !q || [t.name, t.address, t.group, t.connection]
             .join(' ').toLowerCase().includes(q);
@@ -331,7 +587,12 @@
             for (const [grp, tags] of groups) {
                 html += `<div class="g-group">${esc(grp)}</div>`;
                 for (const t of tags) {
-                    html += `<button class="t-row${t.id === store.tagId ? ' sel' : ''}" data-id="${t.id}">
+                    const selIdx = ids.indexOf(t.id);
+                    const selClass = selIdx >= 0 ? ' sel' : '';
+                    const badge = selIdx >= 0
+                        ? `<span class="t-order" style="color:${COLORS[selIdx % COLORS.length]}">${selIdx + 1}</span>`
+                        : '';
+                    html += `<button class="t-row${selClass}" data-id="${t.id}" style="position:relative">${badge}
                         <span class="t-name">${esc(t.name)}</span>
                         <span class="t-meta">${esc(t.address)}${t.unit ? ' · ' + esc(t.unit) : ''}</span></button>`;
                 }
@@ -341,13 +602,37 @@
         for (const row of list.querySelectorAll('.t-row')) {
             row.onclick = () => {
                 const id = +row.dataset.id;
-                store.tagId = (store.tagId === id) ? null : id;
-                lastVal = null;
-                renderTags(); refresh(); openDrawer(false);
+                const cur = store.tagIds;
+                const idx = cur.indexOf(id);
+                if (idx >= 0) {
+                    // Уже выбран — убираем.
+                    cur.splice(idx, 1);
+                    store.tagIds = cur;
+                    lastVals.delete(id);
+                } else {
+                    // Добавляем, если не превышен лимит.
+                    if (cur.length >= MAX_TAGS) { showLimitToast(); return; }
+                    cur.push(id);
+                    store.tagIds = cur;
+                }
+                prevTagCount = -1; // форсируем пересборку
+                renderTags();
+                refresh();
             };
         }
     }
     const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+    // Короткое всплывающее уведомление (лимит сигналов и т.п.).
+    let toastTimer = null;
+    function showToast(msg) {
+        const t = $('toast');
+        t.textContent = msg;
+        t.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+    }
+    function showLimitToast() { showToast('Максимум ' + MAX_TAGS + ' сигналов'); }
 
     loadTags();
     refresh();

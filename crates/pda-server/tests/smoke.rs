@@ -785,7 +785,7 @@ async fn frontend_assets_served() {
     let h = Harness::start().await;
     for (path, marker) in [
         ("/", "btn-tab-charts"),       // index.html — вкладки
-        ("/m.html", "Сигнал не выбран"), // мобильная мини-версия (один график)
+        ("/m.html", "PDA Mobile"),     // мобильная версия (до 5 сигналов, свайп-пан)
         ("/app.css", "--plot-bg"),     // CSS с токенами темы
         ("/app.js", "new uPlot"),      // Charts/Bits
         ("/io.js", "ioRefreshAll"),    // вкладка I/O
