@@ -2335,7 +2335,7 @@ function rebuildChartWindow(win, forceFit = false) {
         },
         plugins: [wheelZoomPlugin('charts', win.cursors), notesPlugin(win)],
         axes: [{ stroke: tc.axis, grid: { stroke: tc.grid } }, { stroke: tc.axis, grid: { stroke: tc.grid } }],
-        series, cursor: { drag: { x: true, y: chartsRectZoom } },
+        series, cursor: { drag: { x: true, y: chartsRectZoom, dist: 16 } },
         // ВАЖНО: значения opts.hooks uPlot вызывает как массивы (hooks[name].forEach),
         // в отличие от хуков плагина, которые он сам нормализует через concat. Голая
         // функция здесь роняет инициализацию графика (TypeError: forEach is not a
@@ -2515,7 +2515,7 @@ async function reloadBits(forceFit = false) {
             // поэтому границы читаем из u.scales.x внутри отложенного вызова.
             setScale: [(u, k) => { if (k === 'x') onBitsScaleChange(u); }],
         },
-        series, cursor: { drag: { x: true, y: bitsRectZoom } }
+        series, cursor: { drag: { x: true, y: bitsRectZoom, dist: 16 } }
     };
     bitsSuppressReload = true;
     const u = new uPlot(opts, data, box);
