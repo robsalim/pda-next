@@ -135,7 +135,7 @@ impl AppCore {
     /// перезапустить. Возвращает ошибку открытия, если новая база недоступна.
     pub async fn switch_database(&self, cfg: DbConfig) -> Result<(), String> {
         let candidate = DatabaseService::open(cfg).await;
-        if let Some(err) = &candidate.last_error {
+        if let Some(err) = &*candidate.last_error.lock().unwrap() {
             return Err(err.clone());
         }
         let new_db = Arc::new(candidate);

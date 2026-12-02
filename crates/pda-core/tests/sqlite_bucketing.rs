@@ -11,6 +11,7 @@
 //! Тест пишу на SQLite, внешние сервисы не нужны.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use chrono::{Duration, Local, TimeZone};
 
@@ -36,9 +37,9 @@ async fn open_temp_sqlite(name: &str) -> DatabaseService {
     };
     let db = DatabaseService::open(cfg).await;
     assert!(
-        db.is_available,
+        db.is_available.load(Ordering::Relaxed),
         "SQLite-база не открылась: {:?}",
-        db.last_error
+        db.last_error.lock().unwrap().clone()
     );
     db
 }

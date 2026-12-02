@@ -5,6 +5,7 @@
 //! Порт и файл БД — временные (bind :0, tempfile), поэтому тест не мешает
 //! запущенному приложению.
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -44,7 +45,7 @@ impl Harness {
             exports.clone(),
         );
         assert!(
-            core.db_snapshot().await.is_available,
+            core.db_snapshot().await.is_available.load(Ordering::Relaxed),
             "SQLite-база должна открыться"
         );
         core.spawn_live_pump();
@@ -446,7 +447,7 @@ async fn manual_pause_survives_process_restart() {
     h.stop().await;
     let cfg = DbConfig { sqlite_path: db_path, ..Default::default() };
     let db2 = std::sync::Arc::new(DatabaseService::open(cfg).await);
-    assert!(db2.is_available, "та же БД открыта заново");
+    assert!(db2.is_available.load(Ordering::Relaxed), "та же БД открыта заново");
     let core2 = AppCore::with_config_path(db2, h.tmp.path().join("db_config.json"));
     core2.start(false).await;
 

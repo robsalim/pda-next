@@ -11,12 +11,14 @@
 //! GUI-запросы идут тем же соединением.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Timelike, Utc};
 use rusqlite::{params, Connection};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio_postgres::types as pg_types;
 
 use super::super::models::{Connection as ConnModel, DataPoint, Engine, Tag};
@@ -203,14 +205,14 @@ impl DatabaseService {
         start: DateTime<Local>,
         end: DateTime<Local>,
     ) -> DbResult<Vec<(i64, Vec<DataPoint>)>> {
-        if tag_ids.is_empty() || !self.is_available {
+        if tag_ids.is_empty() || !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
         let span_ms = (end - start).num_milliseconds();
         let bucket = bucket_ms(span_ms);
         let do_downsample = bucket < span_ms.max(1) && span_ms > 0;
 
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 if !do_downsample {
@@ -253,10 +255,10 @@ impl DatabaseService {
     /// PostgreSQL/Timescale сводят такой запрос к одной записи индекса
     /// (idx_dp_ts_only), тогда как MAX по гипертаблице агрегирует каждый чанк.
     pub async fn get_last_data_time(&self) -> DbResult<Option<i64>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let s: Option<String> = conn
@@ -289,10 +291,10 @@ impl DatabaseService {
     /// Момент самой свежей записи одного тега (epoch, мс). Нужен окну
     /// виртуальных тегов: у виртуала своей истории нет, опора — операнды.
     pub async fn get_last_data_time_for(&self, tag_id: i64) -> DbResult<Option<i64>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let s: Option<String> = conn
@@ -337,10 +339,10 @@ impl DatabaseService {
         end: DateTime<Local>,
         bucket_ms: i64,
     ) -> DbResult<Vec<i64>> {
-        if tag_ids.is_empty() || !self.is_available || bucket_ms <= 0 {
+        if tag_ids.is_empty() || !self.is_available.load(Ordering::Relaxed) || bucket_ms <= 0 {
             return Ok(Vec::new());
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 busy_buckets_sqlite(&conn, tag_ids, &start, &end, bucket_ms)
@@ -356,10 +358,10 @@ impl DatabaseService {
     /// до чекпойнта живут именно в -wal, их тоже считаем).
     /// PostgreSQL — pg_database_size(current_database()).
     pub async fn get_db_info(&self) -> DbResult<(Option<i64>, usize)> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Err("База данных недоступна".into());
         }
-        let tags: usize = match self.be()? {
+        let tags: usize = match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 conn.query_row("SELECT COUNT(*) FROM tags;", [], |r| r.get::<_, i64>(0))
@@ -375,7 +377,7 @@ impl DatabaseService {
                     .unwrap_or(0) as usize
             }
         };
-        let size: Option<i64> = match self.be()? {
+        let size: Option<i64> = match self.be().await? {
             Backend::Sqlite(_) => {
                 let p = &self.cfg.sqlite_path;
                 let mut total: i64 = 0;
@@ -881,9 +883,9 @@ enum Backend {
 /// (allow_offline-режим).
 pub struct DatabaseService {
     cfg: DbConfig,
-    backend: Option<Backend>,
-    pub is_available: bool,
-    pub last_error: Option<DbError>,
+    backend: Arc<RwLock<Option<Backend>>>,
+    pub is_available: Arc<AtomicBool>,
+    pub last_error: Arc<StdMutex<Option<DbError>>>,
     /// TimescaleDB hypertable создан — bucketing можно считать через time_bucket.
     pub timescale: bool,
 }
@@ -905,9 +907,9 @@ impl DatabaseService {
     fn unavailable(cfg: DbConfig, err: DbError) -> Self {
         Self {
             cfg,
-            backend: None,
-            is_available: false,
-            last_error: Some(err),
+            backend: Arc::new(RwLock::new(None)),
+            is_available: Arc::new(AtomicBool::new(false)),
+            last_error: Arc::new(StdMutex::new(Some(err))),
             timescale: false,
         }
     }
@@ -955,7 +957,8 @@ impl DatabaseService {
         // откладывается до первого переключения. Ошибку считаем unsuccessful:
         // база создана, но не готова.
         let target = Self::open_postgres(cfg.clone()).await;
-        match &target.last_error {
+        let last_error = target.last_error.lock().unwrap();
+        match &*last_error {
             Some(err) => Err(format!("база создана, но инициализация не удалась: {err}")),
             None => Ok(true),
         }
@@ -990,9 +993,11 @@ impl DatabaseService {
         match opened {
             Ok(Ok(conn)) => Self {
                 cfg,
-                backend: Some(Backend::Sqlite(Arc::new(AsyncMutex::new(conn)))),
-                is_available: true,
-                last_error: None,
+                backend: Arc::new(RwLock::new(Some(Backend::Sqlite(Arc::new(
+                    AsyncMutex::new(conn),
+                ))))),
+                is_available: Arc::new(AtomicBool::new(true)),
+                last_error: Arc::new(StdMutex::new(None)),
                 timescale: false,
             },
             Ok(Err(err)) => Self::unavailable(cfg, err),
@@ -1023,13 +1028,16 @@ impl DatabaseService {
                     return Self::unavailable(cfg, err);
                 }
                 let has_timescale = try_create_timescale(&client).await;
-                Self {
+                let db = Self {
                     cfg,
-                    backend: Some(Backend::Postgres(client)),
-                    is_available: true,
-                    last_error: None,
+                    backend: Arc::new(RwLock::new(Some(Backend::Postgres(client)))),
+                    is_available: Arc::new(AtomicBool::new(true)),
+                    last_error: Arc::new(StdMutex::new(None)),
                     timescale: has_timescale,
-                }
+                };
+                // Запускаем фоновую задачу переподключения только для PostgreSQL.
+                db.start_reconnection_task();
+                db
             }
             Err(err) => {
                 // Понятная диагностика ошибки подключения.
@@ -1051,11 +1059,111 @@ impl DatabaseService {
     }
 
     /// Бэкенд, если БД доступна.
-    fn be(&self) -> DbResult<Backend> {
+    async fn be(&self) -> DbResult<Backend> {
         self.backend
+            .read()
+            .await
             .clone()
             .ok_or_else(|| "База данных недоступна".to_string())
     }
+
+    /// Запуск фоновой задачи переподключения к PostgreSQL.
+    /// Каждые RECONNECT_INTERVAL_MS проверяет соединение (SELECT 1).
+    /// При разрыве — помечает БД недоступной и пытается переподключиться.
+    fn start_reconnection_task(&self) {
+        // Переподключение только для PostgreSQL.
+        if self.cfg.engine != Engine::Postgres {
+            return;
+        }
+
+        let cfg = self.cfg.clone();
+        let backend = self.backend.clone();
+        let is_available = self.is_available.clone();
+        let last_error = self.last_error.clone();
+
+        let handle = tokio::spawn(async move {
+            let interval = std::time::Duration::from_millis(5_000);
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                ticker.tick().await;
+
+                // Проверяем живое соединение простым запросом.
+                let alive = {
+                    let guard = backend.read().await;
+                    match &*guard {
+                        Some(Backend::Postgres(client)) => {
+                            let c = client.lock().await;
+                            match c.query("SELECT 1", &[]).await {
+                                Ok(_) => true,
+                                Err(_) => false,
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+
+                if alive {
+                    // Соединение живо — убеждаемся, что флаг доступности установлен.
+                    if !is_available.load(Ordering::Relaxed) {
+                        is_available.store(true, Ordering::Relaxed);
+                        *last_error.lock().unwrap() = None;
+                        tracing::info!("postgres: соединение восстановлено");
+                    }
+                    continue;
+                }
+
+                // Соединение потеряно — помечаем недоступной и пытаемся переподключиться.
+                is_available.store(false, Ordering::Relaxed);
+                tracing::warn!("postgres: соединение потеряно, пробуем переподключиться...");
+
+                let attempt = tokio_postgres::Config::new()
+                    .host(&cfg.host)
+                    .port(cfg.port)
+                    .dbname(&cfg.dbname)
+                    .user(&cfg.user)
+                    .password(&cfg.password)
+                    .connect(tokio_postgres::NoTls)
+                    .await;
+
+                match attempt {
+                    Ok((client, conn_task)) => {
+                        tokio::spawn(async move {
+                            if let Err(e) = conn_task.await {
+                                tracing::error!("postgres (reconnect) connection error: {e}");
+                            }
+                        });
+                        let client = Arc::new(AsyncMutex::new(client));
+                        // Проверяем схему (безопасно вызывать повторно).
+                        if let Err(err) = ensure_postgres_schema(&client).await {
+                            *last_error.lock().unwrap() = Some(format!("схема после переподключения: {err}"));
+                            tracing::error!("postgres: ошибка схемы после переподключения: {err}");
+                            continue;
+                        }
+                        let has_timescale = try_create_timescale(&client).await;
+                        // Заменяем бэкенд.
+                        {
+                            let mut guard = backend.write().await;
+                            *guard = Some(Backend::Postgres(client));
+                        }
+                        is_available.store(true, Ordering::Relaxed);
+                        *last_error.lock().unwrap() = None;
+                        tracing::info!("postgres: переподключение успешно (timescale={has_timescale})");
+                    }
+                    Err(err) => {
+                        let msg = format!("postgres: переподключение не удалось: {err}");
+                        *last_error.lock().unwrap() = Some(msg.clone());
+                        tracing::warn!("{msg}");
+                    }
+                }
+            }
+        });
+
+    // Сохраняем хендл задачи (нужно для управления, но пока только для справки).
+    // Невозможно сохранить в &self, поэтому хендл живет внутри задачи.
+    let _ = handle;
+}
 
     pub fn engine(&self) -> Engine {
         self.cfg.engine
@@ -1373,10 +1481,10 @@ impl DbWriter for DatabaseService {
 
     /// Принимает (timestamp, tag_id, value, quality) — качество всегда есть.
     async fn insert_batch(&self, records: &[Record]) -> DbResult<usize> {
-        if records.is_empty() || !self.is_available {
+        if records.is_empty() || !self.is_available.load(Ordering::Relaxed) {
             return Ok(0);
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let mut conn = lock.lock().await;
                 // Одна транзакция на батч: без явной транзакции rusqlite делает
@@ -1518,10 +1626,10 @@ impl DbWriter for DatabaseService {
 
     /// Удаляет точки старше срока хранения. 0 = хранить вечно.
     async fn purge_before(&self, cutoff: DateTime<Local>) -> DbResult<usize> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(0);
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let removed = conn
@@ -1551,10 +1659,10 @@ impl DbWriter for DatabaseService {
 #[async_trait]
 impl DbConfigStore for DatabaseService {
     async fn get_all_connections(&self) -> DbResult<Vec<ConnModel>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let mut stmt = conn
@@ -1584,7 +1692,7 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn add_connection(&self, conn: &ConnModel) -> DbResult<i64> {
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let cfg_json = serde_json::to_string(&conn.config).map_err(|e| e.to_string())?;
                 let conn_db = lock.lock().await;
@@ -1612,7 +1720,7 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn update_connection(&self, conn: &ConnModel) -> DbResult<()> {
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let cfg_json = serde_json::to_string(&conn.config).map_err(|e| e.to_string())?;
                 let c = lock.lock().await;
@@ -1645,7 +1753,7 @@ impl DbConfigStore for DatabaseService {
         if !ids.is_empty() {
             self.delete_tags(&ids).await?;
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 conn.execute(
@@ -1676,11 +1784,11 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn get_all_tags(&self) -> DbResult<Vec<Tag>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
         let sql = format!("SELECT {TAG_SELECT} FROM tags ORDER BY id ASC;");
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
@@ -1702,13 +1810,13 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn get_configured_tags(&self) -> DbResult<Vec<Tag>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
         // Теги только тех подключений, которые ещё есть в конфигурации:
         // защищает вкладки графиков от «сирот» в старых базах.
         let sql = format!("SELECT {TAG_SELECT_T} FROM tags t INNER JOIN connections c ON c.id = t.connection_id ORDER BY t.id ASC;");
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
@@ -1730,10 +1838,10 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn get_tags_by_connection(&self, conn_id: i64) -> DbResult<Vec<Tag>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let sql = format!(
@@ -1764,7 +1872,7 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn add_tag(&self, tag: &Tag) -> DbResult<i64> {
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 conn.execute(
@@ -1811,7 +1919,7 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn update_tag(&self, tag: &Tag) -> DbResult<()> {
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 conn.execute(
@@ -1852,7 +1960,7 @@ impl DbConfigStore for DatabaseService {
         if ids.is_empty() {
             return Ok(());
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 for chunk in chunks(&ids, 500) {
@@ -1933,7 +2041,7 @@ impl DbConfigStore for DatabaseService {
         } else {
             target_group
         };
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 for chunk in chunks(&ids, 500) {
@@ -1981,12 +2089,12 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn get_groups_by_connection(&self, conn_id: i64) -> DbResult<Vec<String>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
         let sql = "SELECT name FROM tag_groups WHERE connection_id = ? ORDER BY name ASC;";
         let psql = "SELECT name FROM tag_groups WHERE connection_id = $1 ORDER BY name ASC;";
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
@@ -2011,7 +2119,7 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn add_group(&self, conn_id: i64, name: &str) -> DbResult<()> {
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 conn.execute(
@@ -2034,7 +2142,7 @@ impl DbConfigStore for DatabaseService {
     }
 
     async fn rename_group(&self, conn_id: i64, old_name: &str, new_name: &str) -> DbResult<()> {
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 conn.execute(
@@ -2088,7 +2196,7 @@ impl DbConfigStore for DatabaseService {
                 self.delete_tags(&ids).await?;
             }
         } else {
-            match self.be()? {
+            match self.be().await? {
                 Backend::Sqlite(lock) => {
                     let conn = lock.lock().await;
                     conn.execute(
@@ -2108,7 +2216,7 @@ impl DbConfigStore for DatabaseService {
                 }
             }
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 conn.execute(
@@ -2133,7 +2241,7 @@ impl DbConfigStore for DatabaseService {
     /// (группы, счётчики) для дерева за один SQL-запрос:
     /// GROUP BY по tags + declared-группы из tag_groups без тегов.
     async fn get_group_counts(&self, conn_id: i64) -> DbResult<Vec<(String, usize)>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
         let mut counts: Vec<(String, usize)> = Vec::new();
@@ -2144,7 +2252,7 @@ impl DbConfigStore for DatabaseService {
                 counts.push((name, n));
             }
         };
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let mut stmt = conn
@@ -2217,10 +2325,10 @@ impl DbConfigStore for DatabaseService {
         start: DateTime<Local>,
         end: DateTime<Local>,
     ) -> DbResult<Vec<DataPoint>> {
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
-        match self.be()? {
+        match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let mut cnt = conn
@@ -2365,14 +2473,14 @@ impl DbConfigStore for DatabaseService {
         delta_ms: i64,
     ) -> DbResult<(Vec<DataPoint>, f64, f64)> {
         let now = Local::now();
-        if !self.is_available {
+        if !self.is_available.load(Ordering::Relaxed) {
             return Ok((
                 Vec::new(),
                 (now - chrono::Duration::milliseconds(delta_ms)).timestamp() as f64,
                 now.timestamp() as f64,
             ));
         }
-        let max_dt: Option<DateTime<Local>> = match self.be()? {
+        let max_dt: Option<DateTime<Local>> = match self.be().await? {
             Backend::Sqlite(lock) => {
                 let conn = lock.lock().await;
                 let mut stmt = conn

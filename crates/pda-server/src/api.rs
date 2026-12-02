@@ -4,6 +4,7 @@
 //! Остальное — CRUD конфигурации и статусы, которые в desktop-версии делали
 //! PyQt-виджеты напрямую через DatabaseService.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use axum::extract::{Path as UrlPath, Query, State};
@@ -734,9 +735,9 @@ pub async fn status(State(core): State<Arc<AppCore>>) -> Json<Value> {
         "view_only": core.is_view_only(),
         "journal": mgr.journal_stats(),
         "db": {
-            "available": db.is_available,
+            "available": db.is_available.load(Ordering::Relaxed),
             "engine": format!("{:?}", db.config().engine).to_lowercase(),
-            "error": db.last_error.clone(),
+            "error": db.last_error.lock().unwrap().clone(),
             "config": db.config().to_json(),
             "size_bytes": size_bytes,
             "tags": tags,
@@ -1244,8 +1245,8 @@ pub async fn db_status(State(core): State<Arc<AppCore>>) -> ApiResult<Json<Value
         Err(_) => (None, 0),
     };
     Ok(Json(json!({
-        "available": db.is_available,
-        "error": db.last_error.clone(),
+        "available": db.is_available.load(Ordering::Relaxed),
+        "error": db.last_error.lock().unwrap().clone(),
         "config": db.config().to_json(),
         "size_bytes": size_bytes,
         "tags": tags,
@@ -1298,17 +1299,20 @@ impl DbSwitchBody {
 /// Тест соединения: открываем кандидат и тут же закрываем.
 pub async fn db_test(Json(b): Json<DbSwitchBody>) -> Json<Value> {
     let candidate = DatabaseService::open(b.into_cfg()).await;
-    match &candidate.last_error {
-        Some(err) => Json(json!({ "ok": false, "error": err })),
-        None => {
-            let n = candidate
-                .get_all_connections()
-                .await
-                .map(|c| c.len())
-                .unwrap_or(0);
-            Json(json!({ "ok": true, "connections": n }))
-        }
+    // Ошибку копируем сразу: guard мьютекса не должен переживать точку await,
+    // иначе future перестанет быть Send.
+    let err = candidate.last_error.lock().unwrap().clone();
+    if let Some(err) = err {
+        return Json(json!({ "ok": false, "error": err }));
     }
+    // Число модулей отдаём обязательно: фронтенд показывает его как
+    // «Найдено модулей: N» на вкладке Database.
+    let n = candidate
+        .get_all_connections()
+        .await
+        .map(|c| c.len())
+        .unwrap_or(0);
+    Json(json!({ "ok": true, "connections": n }))
 }
 
 /// Создать целевую базу. SQLite создаётся

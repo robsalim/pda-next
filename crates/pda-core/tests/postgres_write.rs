@@ -16,6 +16,7 @@
 //!    `cargo test` работал на машинах без PG.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use chrono::{Duration, Local};
 
@@ -68,9 +69,9 @@ async fn open_test_db() -> Option<DatabaseService> {
         .unwrap_or_else(|e| panic!("создание тестовой базы '{}': {e}", cfg.dbname));
     let db = DatabaseService::open(cfg).await;
     assert!(
-        db.is_available,
+        db.is_available.load(Ordering::Relaxed),
         "тестовая база не открылась: {:?}",
-        db.last_error
+        db.last_error.lock().unwrap().clone()
     );
     Some(db)
 }

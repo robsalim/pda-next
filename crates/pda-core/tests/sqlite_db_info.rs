@@ -6,6 +6,7 @@
 
 use chrono::{Duration, Local};
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 use pda_core::database::db_service::{DatabaseService, DbConfig, DbConfigStore, DbWriter};
 use pda_core::models::{Connection, Engine, Tag};
@@ -22,7 +23,7 @@ async fn open_temp_sqlite(name: &str) -> DatabaseService {
         ..Default::default()
     };
     let db = DatabaseService::open(cfg).await;
-    assert!(db.is_available, "SQLite-база не открылась: {:?}", db.last_error);
+    assert!(db.is_available.load(Ordering::Relaxed), "SQLite-база не открылась: {:?}", db.last_error.lock().unwrap().clone());
     db
 }
 
