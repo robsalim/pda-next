@@ -522,6 +522,13 @@ impl DriverManager {
         self.historian.collector().set_retention_days(days);
     }
 
+    /// Писатель истории — чтобы API мог прогоать очистку по сроку хранения
+    /// СЕЙЧАС, не дожидаясь фонового цикла (он ходит раз в 5 минут).
+    /// Кнопка «Применить» на вкладке Database обязана давать видимый результат.
+    pub fn collector(&self) -> Arc<crate::database::collector::Collector> {
+        self.historian.collector().clone()
+    }
+
     pub fn journal_stats(&self) -> serde_json::Value {
         self.historian.stats()
     }

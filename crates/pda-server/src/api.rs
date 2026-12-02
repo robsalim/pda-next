@@ -760,7 +760,47 @@ pub async fn set_retention(
         mgr.set_retention_days(days);
     }
     persist_retention(&core, days);
-    Json(json!({ "ok": true, "days": days }))
+
+    // Очистка сразу, а не «когда фоновый цикл дойдёт» (он раз в 5 минут):
+    // иначе оператор жмёт «Применить», смотрит на тот же размер базы и
+    // решает, что глубина хранения не работает. Guard снимаем до await.
+    let collector = core.manager.read().await.collector();
+    let removed = if days > 0.0 {
+        collector.purge_expired().await
+    } else {
+        0
+    };
+    // purge_expired ошибку не возвращает (она идёт в last_error журнала),
+    // иначе «0 удалено» неотличимо от «чистка упала».
+    let error = collector.last_error_text();
+    Json(json!({ "ok": error.is_none(), "days": days, "removed": removed, "error": error }))
+}
+
+/// Немедленная чистка по кнопке «Почистить сейчас» без смены глубины
+/// хранения. Работает на текущем retention_days: нужен случай, когда
+/// оператор уже выставил срок, но не хочет ждать фонового цикла (раз в
+/// 5 минут) либо хочет повторить чистку после ручного удаления данных.
+pub async fn purge_now(State(core): State<Arc<AppCore>>) -> Json<Value> {
+    let collector = core.manager.read().await.collector();
+    let days = collector.retention_days();
+    // retention = 0 («вечно») — чистить нечего и незачем: честно отвечаем,
+    // что чистка выключена, а не возвращаем молчаливый «0 удалено».
+    if days <= 0.0 {
+        return Json(json!({
+            "ok": false,
+            "removed": 0,
+            "error": "Глубина хранения = 0 (хранить вечно): чистка выключена",
+        }));
+    }
+    let removed = collector.purge_expired().await;
+    let error = collector.last_error_text();
+    Json(json!({
+        "ok": error.is_none(),
+        "days": days,
+        "removed": removed,
+        "error": error,
+        "last_purge": collector.stats_json()["last_purge"],
+    }))
 }
 
 /// Обновить ключ retention_days в db_config.json (read-patch-write): глубина
@@ -2170,6 +2210,7 @@ pub fn router(core: Arc<AppCore>) -> Router {
         .route("/live/ws", get(crate::ws::live_ws))
         .route("/status", get(status))
         .route("/retention", post(set_retention))
+        .route("/purge_now", post(purge_now))
         .route("/polling", post(set_polling))
         .route("/charts/presets", get(chart_presets))
         .route("/charts/presets/save", post(save_chart_preset))

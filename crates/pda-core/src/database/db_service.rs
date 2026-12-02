@@ -1625,6 +1625,13 @@ impl DbWriter for DatabaseService {
     }
 
     /// Удаляет точки старше срока хранения. 0 = хранить вечно.
+    ///
+    /// ВАЖНО: чистятся ОБЕ таблицы истории. Сводная `data_points_summary`
+    /// (минутные бакеты) обслуживает окна крупнее минутного шага — окна от
+    /// ~3.5 суток при MAX_POINTS=5000, т.е. «24 часа»/«72 часа» в Archive.
+    /// Если оставить её нетронутой, retention формально отработает (raw-точки
+    /// удалены, размер базы уменьшился), а пользователь продолжит видеть
+    /// удалённую историю на больших окнах и решит, что чистка не сработала.
     async fn purge_before(&self, cutoff: DateTime<Local>) -> DbResult<usize> {
         if !self.is_available.load(Ordering::Relaxed) {
             return Ok(0);
@@ -1642,14 +1649,56 @@ impl DbWriter for DatabaseService {
             }
             Backend::Postgres(lock) => {
                 let c = lock.lock().await;
-                let removed = c
+                let utc = cutoff.with_timezone(&Utc);
+                let mut removed = 0usize;
+
+                // TimescaleDB: DELETE только помечает кортежи мёртвыми, файл
+                // чанка остаётся на диске и pg_database_size не падает —
+                // «почистил, а размер тот же». drop_chunks роняет чанки,
+                // которые УЖЕ ЦЕЛИКОМ старше cutoff, и место возвращается ОС
+                // сразу. Чанк, перекрытый cutoff частично, остаётся — его
+                // добирает DELETE ниже.
+                if self.timescale {
+                    let secs = (Utc::now() - utc).num_seconds() as f64;
+                    match c
+                        .execute(
+                            "SELECT drop_chunks('data_points'::regclass,
+                                    older_than => make_interval(secs => $1));",
+                            &[&secs],
+                        )
+                        .await
+                    {
+                        Ok(n) => {
+                            if n > 0 {
+                                tracing::info!("retention: сброшено чанков TimescaleDB: {n}");
+                            }
+                        }
+                        // Старые/чужие сборки без drop_chunks или без прав —
+                        // не ошибка: обычный DELETE всё равно сделает работу.
+                        Err(e) => tracing::debug!("retention: drop_chunks недоступен: {e}"),
+                    }
+                }
+
+                removed += c
                     .execute(
                         "DELETE FROM data_points WHERE \"timestamp\" < $1;",
-                        &[&cutoff.with_timezone(&Utc)],
+                        &[&utc],
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
-                Ok(removed as usize)
+                    .map_err(|e| e.to_string())?
+                    as usize;
+
+                // Сводная таблица переживает чистку data_points — см. шапку метода.
+                removed += c
+                    .execute(
+                        "DELETE FROM data_points_summary WHERE \"bucket\" < $1;",
+                        &[&utc],
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                    as usize;
+
+                Ok(removed)
             }
         }
     }

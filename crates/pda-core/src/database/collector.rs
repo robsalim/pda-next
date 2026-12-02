@@ -326,8 +326,19 @@ impl Collector {
         }
     }
 
-    fn retention_days(&self) -> f64 {
+    pub fn retention_days(&self) -> f64 {
         f64::from_bits(self.retention_days.load(Ordering::Relaxed))
+    }
+
+    /// Последняя ошибка писателя/очистки, empty -> None. Нужна API, чтобы
+    /// отличить «нечего удалять» от «чистка упалась с ошибкой».
+    pub fn last_error_text(&self) -> Option<String> {
+        let t = self.last_error.lock().clone();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
     }
 
     async fn write(&self, batch: &[Record]) -> usize {
@@ -363,6 +374,7 @@ impl Collector {
         let writer = self.writer.read().clone();
         match writer.purge_before(cutoff).await {
             Ok(removed) => {
+                *self.last_error.lock() = String::new();
                 *self.last_purge.lock() = Some(Local::now());
                 if removed > 0 {
                     self.publish();
