@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Скрипт для macOS: скачивает исходники PDA Next-Gen с GitHub и собирает через cargo.
-# Перед запуском убедитесь, что установлены Xcode Command Line Tools (xcode-select --install)
-# и Rust (https://rustup.rs/).
+# Скрипт для macOS: собирает PDA Next-Gen через cargo.
+# Если запущен из папки с репозиторием (.git есть) — просто обновляет и собирает.
+# Если запущен из пустой папки — клонирует репозиторий сюда.
+# Если запущен из любой другой папки — создаёт подпапку pda-next.
 
 REPO_URL="https://github.com/robsalim/pda-next.git"
-DIR="pda-next"
 
 echo "==> Проверка инструментов..."
 command -v git >/dev/null 2>&1 || { echo "Ошибка: git не установлен"; exit 1; }
 command -v cargo >/dev/null 2>&1 || { echo "Ошибка: cargo не найден. Установите Rust: https://rustup.rs/"; exit 1; }
 
-echo "==> Клонирование репозитория..."
-if [ -d "$DIR" ]; then
-  echo "Папка '$DIR' уже существует — обновляю..."
-  cd "$DIR"
-  git pull origin main
+echo "==> Проверка репозитория..."
+if [ -d ".git" ]; then
+    echo "Репозиторий уже здесь — обновляю..."
+    git pull origin main
+elif [ -z "$(ls -A . 2>/dev/null)" ]; then
+    echo "Папка пуста — клонирую репозиторий сюда..."
+    git clone --depth 1 "$REPO_URL" .
 else
-  git clone --depth 1 "$REPO_URL" "$DIR"
-  cd "$DIR"
+    echo "Текущая папка не пуста и не является репозиторием."
+    echo "Клонирую в подпапку ./pda-next ..."
+    git clone --depth 1 "$REPO_URL" pda-next
+    cd pda-next
 fi
 
 echo "==> Сборка через cargo (release)..."
