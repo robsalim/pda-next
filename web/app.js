@@ -928,6 +928,87 @@ function wheelZoomPlugin(chartType, cursors) {
                     });
                 }
 
+                // Ручной масштаб по Y (только Charts): колесо над шкалой значений
+                // зумит Y вокруг курсора, перетаскивание шкалы двигает окно по Y
+                // (pyqtgraph: ItemIsMovable на оси + mouse zoom). Флаг win.yManual
+                // ставит хук setScale — live-тик с тех пор НЕ автофитит Y, а
+                // «y A»/dblclick по шкале возвращают автомасштаб.
+                if (chartType === 'charts') {
+                    const yAxisEl = u.axes[1] && u.axes[1]._el;
+                    if (yAxisEl) {
+                        yAxisEl.style.cursor = axisPanCursor(false);
+                        yAxisEl.title = 'Колесо — масштаб по Y, перетащить — сдвиг по Y, двойной клик — авто';
+                        yAxisEl.addEventListener('wheel', e => {
+                            e.preventDefault();
+                            activate();
+                            const w = chartWindows.find(x => x.chart === u);
+                            let d = e.deltaY;
+                            if (e.deltaMode === 1) d *= 32;
+                            else if (e.deltaMode === 2) d *= 400;
+                            d = Math.max(-240, Math.min(240, d));
+                            const k = Math.pow(1.0022, d);
+                            const yMin = u.scales.y.min, yMax = u.scales.y.max;
+                            const span = yMax - yMin;
+                            if (!(span > 0)) return;
+                            // Якорь — точка под курсором: у вертикальной шкалы
+                            // позиция меряется от ВЕРХА (max), поэтому ratio
+                            // считаем от max, а не от min (как по X).
+                            const top = e.clientY - plot.getBoundingClientRect().top;
+                            const anchor = u.posToVal(top, "y");
+                            if (anchor == null) return;
+                            const next = span * k;
+                            const ratio = (yMax - anchor) / span;
+                            const yNew = { min: anchor - (1 - ratio) * next, max: anchor + ratio * next };
+                            // Включаем ручной РЕЖИМ СРАЗУ (auto:false на y-scale),
+                            // иначе uPlot пересчитает Y при следующем пан-зуме X.
+                            if (w) setYManual(w, true, yNew);
+                            u.setScale("y", yNew);
+                        }, { passive: false });
+                        yAxisEl.addEventListener('mousedown', e => {
+                            if (e.button !== 0) return;
+                            e.preventDefault();
+                            activate();
+                            // bbox в device-пикселях, мышь — CSS-пиксели (pxRatio —
+                            // экземплярное свойство, см. пан по оси времени).
+                            const bbH = u.bbox.height / (u.pxRatio || 1);
+                            const span = u.scales.y.max - u.scales.y.min;
+                            if (!(bbH > 0) || !(span > 0)) return;
+                            const startY = e.clientY, min0 = u.scales.y.min, max0 = u.scales.y.max;
+                            const w = chartWindows.find(x => x.chart === u);
+                            // Ручной режим с ТЕКУЩИМ диапазоном: даже если мышь
+                            // так и не сдвинется, Y перестаёт зависеть от X-зума.
+                            if (w) setYManual(w, true, { min: min0, max: max0 });
+                            yAxisEl.style.cursor = axisPanCursor(true);
+                            document.body.style.userSelect = 'none';
+                            holdLive(chartType);
+                            const onMove = (ev) => {
+                                // Тянем вниз -> содержимое едет вниз -> видимый
+                                // диапазон смещается вверх (min/max растут).
+                                const dv = ((ev.clientY - startY) / bbH) * span;
+                                const yPan = { min: min0 + dv, max: max0 + dv };
+                                if (w) w.yRange = yPan;
+                                u.setScale('y', yPan);
+                            };
+                            const onUp = () => {
+                                window.removeEventListener('mousemove', onMove);
+                                window.removeEventListener('mouseup', onUp);
+                                yAxisEl.style.cursor = axisPanCursor(false);
+                                document.body.style.userSelect = '';
+                            };
+                            window.addEventListener('mousemove', onMove);
+                            window.addEventListener('mouseup', onUp);
+                        });
+                        // Двойной клик по шкале — вернуть автомасштаб Y, не
+                        // трогая зум по времени (dblclick по полю — общий сброс).
+                        yAxisEl.addEventListener('dblclick', e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            const w = chartWindows.find(x => x.chart === u);
+                            if (w) autoScaleYWindow(w);
+                        });
+                    }
+                }
+
 
                 // Перетаскивание курсоров X1/X2 (аналог movable InfiniteLine из chart_widget.py).
                 // Capture-слушатель на u.root срабатывает ДО обработчика uPlot на .u-over:
@@ -1079,12 +1160,34 @@ function autoScaleX() {
     if (win.id === activeWindowId) userZoomedCharts = false;
 }
 
+/// Включить/выключить ручной масштаб Y.
+/// При on=true uPlot перестаёт сам пересчитывать Y при зуме/пане по времени
+/// (иначе пан за ось X «замыливал» ручной диапазон).
+/// При on=false — uPlot снова автофитит Y (live-тик, рамочный зум, dblclick).
+function setYManual(win, on, range) {
+    if (!win || !win.chart) return;
+    win.yManual = on;
+    win.yRange = on ? range : null;
+    const sc = win.chart.scales.y;
+    if (sc) sc.auto = () => !on;
+}
+
 /// Автомасштаб по Y — вписать кривые в ТЕКУЩЕЕ окно по X (в pyqtgraph это
 /// enableAutoRange(axis='y')). Нужно после того, как по времени приблизили
 /// узкий участок и кривая упёрлась в край графика.
+/// Снимает ручной режим Y: setScale('y') внутри fitYToVisible гасим
+/// suppressReload — иначе асинхронный хук setScale вернул бы yManual=true
+/// сразу после нашего сброса (и auto:true восстановится через setYManual).
+function autoScaleYWindow(win) {
+    if (!win || !win.chart) return;
+    setYManual(win, false, null);
+    win.suppressReload = true;
+    fitYToVisible(win.chart);
+    Promise.resolve().then(() => { if (win.chart) win.suppressReload = false; });
+}
+
 function autoScaleY() {
-    const win = getActiveWindow();
-    if (win && win.chart) fitYToVisible(win.chart);
+    autoScaleYWindow(getActiveWindow());
 }
 
 /// Перенести временные границы АКТИВНОГО окна графика на все остальные окна.
@@ -2169,7 +2272,8 @@ async function reloadCharts(forceFit = false, skipOverview = false) {
             // Фит по полному интервалу последней загрузки + авто-Y, как делал
             // rebuild с fit=true: окно едет за текущим моментом.
             if (win.fullT1 > win.fullT0) win.chart.setScale('x', { min: win.fullT0, max: win.fullT1 });
-            fitYToVisible(win.chart);
+            // Ручной масштаб Y (колесо/drag по шкале) live-тик не перетирает.
+            if (!win.yManual) fitYToVisible(win.chart);
             Promise.resolve().then(() => { if (win.chart) win.suppressReload = false; });
         } else {
             rebuildChartWindow(win, forceFit);
@@ -2326,12 +2430,17 @@ function rebuildChartWindow(win, forceFit = false) {
     // дорожки: их 0/1 иначе сплющивают автомасштаб. Без бит — всё как
     // раньше (uPlot сам вписывает кривые); когда биты есть, но аналогов
     // нет, остаётся авто-диапазон 0…1.
-    const yR = bitSi.length ? chartYRange(win) : null;
+    // Ручной масштаб Y (колесо/drag по шкале) переживает пересборку графика;
+    // forceFit (явная загрузка, dblclick, «🔍 100%») возвращает автомат.
+    if (forceFit) { win.yManual = false; win.yRange = null; }
+    const yR = (win.yManual && win.yRange)
+        ? win.yRange
+        : (bitSi.length ? chartYRange(win) : null);
     const opts = {
         width: box.clientWidth || 1000, height: box.clientHeight || 400,
         scales: {
             x: { time: true, min: fit ? tMin : undefined, max: fit ? tMax : undefined },
-            y: yR ? { min: yR.min, max: yR.max } : {},
+            y: yR ? { min: yR.min, max: yR.max, auto: !win.yManual } : {},
         },
         plugins: [wheelZoomPlugin('charts', win.cursors), notesPlugin(win)],
         axes: [{ stroke: tc.axis, grid: { stroke: tc.grid } }, { stroke: tc.axis, grid: { stroke: tc.grid } }],
@@ -2347,9 +2456,19 @@ function rebuildChartWindow(win, forceFit = false) {
             // win.suppressReload — на них НЕ реагируем. Реагируем только на
             // пользовательский wheel/drag-zoom, который сам ставит setScale.
             setScale: [(u, scaleKey) => {
-                if (scaleKey !== 'x') return;
                 const w = chartWindows.find(x => x.chart === u);
                 if (!w || w.suppressReload) return;
+                if (scaleKey === 'y') {
+                    // uPlot сам пересчитывает Y при зуме/пане по времени —
+                    // это НЕ действие пользователя. Считаем «ручным» только
+                    // явное выделение рамкой («ЗУМ окна»). Пока yManual уже
+                    // включён (колесо/драг по шкале Y) — обновляем диапазон
+                    // для всякого (рамочный зум, перебор курсоров).
+                    if (!w.yManual && !chartsRectZoom) return;
+                    setYManual(w, true, { min: u.scales.y.min, max: u.scales.y.max });
+                    return;
+                }
+                if (scaleKey !== 'x') return;
                 // w.autoScaleExit ставит кнопка «x→ 100%»: хук setScale в uPlot
                 // асинхронный и иначе перезаписал бы сброс флага после выхода из зума.
                 if (w.autoScaleExit) { w.autoScaleExit = false; w.zoomed = false; }
