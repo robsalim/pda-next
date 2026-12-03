@@ -10,6 +10,7 @@
     --legend-bg: rgba(28, 28, 28, 0.70); --legend-border: rgba(130, 130, 130, 0.30);
     --chip-x: #C8C8C8;
     --active-window-border: #647C8C;
+    --active-handle: #647C8C;
     --ok: #00E676; --error: #FF6384; --warn: #FFCE56; --hint: #A0A0A0;
     --selection: #094771; --scroll: #424242;
     --handle: #3F596B; --favorite-bg: #5A3F596B;
@@ -20,6 +21,8 @@
     --btn-violet: #35404C; --btn-violet-border: #4E5C6C; --btn-violet-text: #BAC7D3; --btn-violet-hover: #414E5C;
     --btn-danger: #4C2A2C; --btn-danger-border: #714145; --btn-danger-text: #F2A0A0; --btn-danger-hover: #5C3437;
     --btn-teal: #1E4247; --btn-teal-border: #37636A; --btn-teal-text: #8FD9D0; --btn-teal-hover: #275358;
+    /* жёлтая кнопка «вкл» (режим заметки на Charts) */
+    --btn-warn: #FFCE56; --btn-warn-border: #B58900; --btn-warn-text: #111111; --btn-warn-hover: #FFD97F;
 }
 body.light {
     --bg: #F3F3F3; --panel: #EAEAEA; --input: #FFFFFF; --hover: #DADEE4;
@@ -31,6 +34,7 @@ body.light {
     --legend-bg: rgba(255, 255, 255, 0.85); --legend-border: rgba(154, 160, 166, 0.55);
     --chip-x: #5A5A5A;
     --active-window-border: #0078D4;
+    --active-handle: #5A8BA8;
     --ok: #1B7F3B; --error: #C0392B; --warn: #B7791F; --hint: #5C5C5C;
     --selection: #CCE4F7; --scroll: #C8C8C8;
     --handle: #AFC4D6; --favorite-bg: #280078D4;
@@ -41,6 +45,8 @@ body.light {
     --btn-violet: #ECEEF1; --btn-violet-border: #D5D9DF; --btn-violet-text: #3F4C5A; --btn-violet-hover: #DFE3E8;
     --btn-danger: #FCE7E6; --btn-danger-border: #F3C6C3; --btn-danger-text: #B03A32; --btn-danger-hover: #F8D7D5;
     --btn-teal: #E0F2F1; --btn-teal-border: #BFE0DD; --btn-teal-text: #0E6F66; --btn-teal-hover: #CFEAE7;
+    /* жёлтая кнопка «вкл» (режим заметки на Charts) */
+    --btn-warn: #FFD700; --btn-warn-border: #8A6D00; --btn-warn-text: #111111; --btn-warn-hover: #FFE066;
 }
 * { box-sizing: border-box; }
 body {
@@ -97,6 +103,9 @@ button[disabled] { opacity: .5; cursor: default; }
 .btn-edit:hover { background: var(--btn-violet-hover); border-color: var(--btn-violet-border); }
 .btn-teal { background: var(--btn-teal); color: var(--btn-teal-text); border: 1px solid var(--btn-teal-border); font-weight: bold; }
 .btn-teal:hover { background: var(--btn-teal-hover); border-color: var(--btn-teal-border); }
+/* жёлтая кнопка «вкл» — режим заметки на Charts */
+.btn-warn { background: var(--btn-warn); color: var(--btn-warn-text); border: 1px solid var(--btn-warn-border); font-weight: bold; }
+.btn-warn:hover { background: var(--btn-warn-hover); border-color: var(--btn-warn-border); }
 .btn-del { background: var(--btn-danger); color: var(--btn-danger-text); border: 1px solid var(--btn-danger-border); font-weight: bold; }
 .btn-del:hover { background: var(--btn-danger-hover); border-color: var(--btn-danger-border); }
 .mini-btn { padding: 3px 8px; font-size: 13px; }
@@ -119,8 +128,10 @@ button[disabled] { opacity: .5; cursor: default; }
 .chart-window.drop-target { border-color: var(--accent); }
 .chart-window.resizing { user-select: none; }
 /* Ручка ресайза окна графика за нижний край (аналог resize_handle из chart_widget.py) */
-.resize-handle { position: absolute; z-index: 12; left: 0; right: 0; bottom: 0; height: 8px; background: var(--handle); cursor: ns-resize; border-radius: 0 0 3px 3px; opacity: .8; }
+.resize-handle { position: absolute; z-index: 12; left: 0; right: 0; bottom: 0; height: 6px; background: var(--handle); cursor: ns-resize; border-radius: 0 0 3px 3px; opacity: .8; }
 .resize-handle:hover { opacity: 1; }
+/* на активном окне полоса выше и цветом рамки активного окна — заметнее и отличается */
+.chart-window.active .resize-handle { height: 8px; background: var(--active-handle); opacity: 1; }
 .window-close { position: absolute; z-index: 10; top: 6px; right: 6px; width: 22px; height: 22px; padding: 0; background: var(--btn-danger); color: var(--btn-danger-text); border: 1px solid var(--btn-danger-border); font-weight: normal; font-size: 15px; line-height: 1; }
 .window-close:hover { background: var(--btn-danger-hover); border-color: var(--btn-danger-border); }
 .chart-legend { position: absolute; z-index: 5; top: 12px; left: 36px; display: flex; flex-direction: column; gap: 3px; padding: 5px 8px; background: var(--legend-bg); border: 1px solid var(--legend-border); border-radius: 4px; }

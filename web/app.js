@@ -227,7 +227,7 @@ function applyRectZoomToBits(on) {
     u.cursor.drag.setScale = true;
 }
 
-/// Переключить режим заметки. Подсвечивает кнопку зелёным, как rect-zoom.
+/// Переключить режим заметки. Подсвечивает кнопку жёлтым, когда режим включён.
 function toggleNoteMode() {
     chartsNoteMode = !chartsNoteMode;
     updateNoteModeButton();
@@ -247,7 +247,7 @@ function toggleNoteMode() {
 function updateNoteModeButton() {
     const btn = document.getElementById('btn-note-charts');
     if (!btn) return;
-    btn.classList.toggle('btn-add', chartsNoteMode);
+    btn.classList.toggle('btn-warn', chartsNoteMode);
     btn.classList.toggle('btn-action', !chartsNoteMode);
 }
 
@@ -1743,8 +1743,8 @@ function bindChartAreaDrop() {
 
 function addSignal(tagId) { addSignals([tagId]); }
 
-function removeSignal(tagId) {
-    const win = getActiveWindow();
+function removeSignal(tagId, winId) {
+    const win = winId != null ? chartWindows.find(w => w.id === winId) : getActiveWindow();
     if (!win) return;
     win.signals = win.signals.filter(s => s.tag.id !== tagId);
     rebuildChartWindow(win);
@@ -2045,7 +2045,7 @@ function bindLegendValues(win, chart) {
 function renderLegend(win, legend) {
     legend.innerHTML = win.signals.map((s, idx) => {
         const color = COLORS[idx % COLORS.length];
-        return `<div class="legend-row" onmouseenter="legendHover(${win.id},${idx},true)" onmouseleave="legendHover(${win.id},${idx},false)"><span class="legend-line" style="background-color:${color};"></span><span class="legend-name" style="color:${color};">${escHtml(s.tag.name)}</span><span class="legend-val" data-idx="${idx}" style="color:${color};"></span><button class="legend-del" onclick="removeSignal(${s.tag.id}); event.stopPropagation();">×</button></div>`;
+        return `<div class="legend-row" onmouseenter="legendHover(${win.id},${idx},true)" onmouseleave="legendHover(${win.id},${idx},false)"><span class="legend-line" style="background-color:${color};"></span><span class="legend-name" style="color:${color};">${escHtml(s.tag.name)}</span><span class="legend-val" data-idx="${idx}" style="color:${color};"></span><button class="legend-del" onclick="removeSignal(${s.tag.id}, ${win.id}); event.stopPropagation();">×</button></div>`;
     }).join('');
     win.legendVals = Array.from(legend.querySelectorAll('.legend-val'));
     legend.style.display = win.signals.length ? 'flex' : 'none';
