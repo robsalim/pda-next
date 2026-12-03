@@ -72,7 +72,9 @@
         #sig-time { font-size: 12px; white-space: nowrap; flex: none; }
 
         main { flex: 1; min-height: 0; position: relative; }
-        #chart { position: absolute; inset: 4px 2px 2px 2px; touch-action: pan-y; }
+        /* touch-action:none — ни вертикальный скролл, ни системный пинч не
+           перехватывают жесты: свайп = панорама (X/Y), щипок = зум по X или Y. */
+        #chart { position: absolute; inset: 4px 2px 2px 2px; touch-action: none; }
         #empty-hint {
             position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
             color: var(--text-faint); text-align: center; padding: 24px; pointer-events: none;
@@ -219,7 +221,11 @@
     let lastVals = new Map();   // tagId → value (latest)
     let noData = false;         // ни у одного выбранного нет точек в окне
     let followLive = true;      // автоследить за текущим временем
-    let visibleRange = null;    // [t0, t1] когда НЕ followLive (панорамирование)
+    let liveSpan = null;        // свой шаг окна (сек) после зума, пока followLive
+    let livePad = 0;            // сек зазора от «сейчас» до правого края (не прыгает при зуме)
+    let visibleRange = null;    // [t0, t1] когда НЕ followLive (панорамирование/зум в истории)
+    let yAuto = true;           // автомасштаб по Y (выключается жестом по вертикали)
+    let yRange = null;          // [min, max] когда yAuto=false — ручной масштаб по оси значений
     let dataT0 = null;          // границы загруженных данных (для подсказки)
     let dataT1 = null;
 
@@ -275,6 +281,13 @@
             scales: { x: { time: true }, y: { auto: true } },
             hooks: { init: [] },
         }, [[], []], el);
+        // Ручной масштаб по Y переживает пересборку графика (смена темы/сигналов).
+        // uPlot читает auto из замыкания, построенного при init, поэтому
+        // переключать нужно ch.scales.y.auto, а не options.scales.y.auto.
+        if (!yAuto && yRange) {
+            ch.scales.y.auto = () => false;
+            ch.setScale('y', { min: yRange[0], max: yRange[1] });
+        }
     }
     makeChart();
     addEventListener('resize', () => ch && ch.setSize({ width: $('chart').clientWidth,
@@ -284,52 +297,249 @@
         refresh();
     }, 250));
 
-    // ------------------------------------------------ Панорамирование свайпом
-    (function setupPan() {
+    // ------------------------------------------------ Жесты
+    //  1 палец горизонтально — панорама по времени;
+    //  1 палец вертикально  — панорама по значениям (Y);
+    //  щипок «горизонтально» — зум по X, «вертикально» — зум по Y;
+    //  якорь зума — точка пересечения перекрестия (последний тап);
+    //  двойной тап — сброс Y в автомасштаб.
+    (function setupGestures() {
         const chartEl = $('chart');
-        let startX = 0, scaleMin = 0, scaleMax = 0, isPanning = false;
+        const MIN_SPAN = 10;         // сек — сильнее не приближаем по времени
+        const MAX_SPAN = 7 * 86400;  // сек — дальше не отдаляем по времени
+
+        const rect = () => chartEl.getBoundingClientRect();
+        const touchDist = (t) => Math.hypot(t[0].clientX - t[1].clientX,
+                                            t[0].clientY - t[1].clientY);
+        const clamp01 = (v) => v < 0 ? 0 : v > 1 ? 1 : v;
+        // uPlot хранит bbox в device-пикселях (bbox.left = css * devicePixelRatio),
+        // а координаты касаний приходят в CSS-пикселях. Без деления на DPR доля
+        // сдвигалась бы к левому/верхнему краю и зум уходил бы «от края».
+        const plot = () => {
+            const b = ch.bbox, d = devicePixelRatio || 1;
+            return { left: b.left / d, top: b.top / d, width: b.width / d, height: b.height / d };
+        };
+        // Доли [0..1] внутри области графика (без осей) от координаты u-wrap:
+        // именно в них uPlot рисует перекрестие (cursor.left / cursor.top).
+        const fxw = (x) => { const p = plot(); return p.width <= 0 ? 0.5 : clamp01((x - p.left) / p.width); };
+        const fyw = (y) => { const p = plot(); return p.height <= 0 ? 0.5 : clamp01((y - p.top) / p.height); };
+
+        // Точка перекрестия: последний одиночный тап в координатах u-wrap (CSS px).
+        // Она же якорь зума — при смене масштаба остаётся на своём пикселе.
+        let poiX = -1, poiY = -1;
+
+        // Где сейчас перекрестие, в координатах u-wrap. uPlot хранит
+        // cursor.left/top относительно области графика (u-over сдвинут на bbox),
+        // поэтому добавляем смещение plot-области.
+        const crosshair = () => {
+            const p = plot();
+            if (ch.cursor.left >= 0) {
+                return { x: p.left + ch.cursor.left,
+                         y: p.top + (ch.cursor.top >= 0 ? ch.cursor.top : p.height / 2) };
+            }
+            if (poiX >= 0) return { x: poiX, y: poiY };
+            return null;
+        };
+
+        const ySpan = () => {
+            const s = ch.scales.y;
+            const sp = s.max - s.min;
+            // Постоянный сигнал даёт размах 0 — берём запас, иначе жест не сработает.
+            return isFinite(sp) && sp > 0 ? sp : Math.max(Math.abs(s.min || 0) * 0.1, 1);
+        };
+        // Текущее окно Y (с запасом для сигнала-константы).
+        const yWindow = () => {
+            const s = ch.scales.y;
+            const mid = (s.min + s.max) / 2;
+            const half = ySpan() / 2;
+            return [mid - half, mid + half];
+        };
+        // Применяем ручной диапазон Y: uPlot пересчитывает ось только когда
+        // scale.auto() возвращает true, поэтому переключаем сам замыкание scale.
+        const applyY = (min, max) => {
+            if (!isFinite(min) || !isFinite(max) || max <= min) return;
+            if (yAuto) showToast('Масштаб по Y вручную · двойной тап — сброс');
+            yAuto = false;
+            yRange = [min, max];
+            ch.scales.y.auto = () => false;
+            ch.setScale('y', { min, max });
+        };
+
+        // Пан одним пальцем: направление выбирается по первому движению.
+        let startX = 0, startY = 0, xMin0 = 0, xMax0 = 0, yMin0 = 0, yMax0 = 0;
+        let axis = null;
+        // Зум двумя пальцами: ось зависит от того, как разведены пальцы.
+        // anchor — величина под якорем, fx0/fy0 — доля якоря; оба фиксированы
+        // на всё время жеста, поэтому точка перекрестия не «уезжает».
+        let dist0 = 0, span0 = 0, anchor = 0, fx0 = 0.5, fy0 = 0.5, pinAxis = null;
+        // Двойной тап.
+        let tapCandidate = false, tapT0 = 0, lastTapT = 0;
 
         chartEl.addEventListener('touchstart', (e) => {
+            if (e.touches.length >= 2) {
+                // Переход 1→2 пальца: панорама отменяется, начинается щипок.
+                axis = null;
+                tapCandidate = false;
+                const dx = e.touches[1].clientX - e.touches[0].clientX;
+                const dy = e.touches[1].clientY - e.touches[0].clientY;
+                dist0 = Math.max(Math.hypot(dx, dy), 1);
+                // Пальцы разведены преимущественно по вертикали → крутим ось Y.
+                pinAxis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
+                // Якорь — точка пересечения перекрестия; если его нет, середина жеста.
+                const r = rect();
+                const ch_ = crosshair();
+                const ax = ch_ ? ch_.x : (e.touches[0].clientX + e.touches[1].clientX) / 2 - r.left;
+                const ay = ch_ ? ch_.y : (e.touches[0].clientY + e.touches[1].clientY) / 2 - r.top;
+                fx0 = fxw(ax);
+                fy0 = fyw(ay);
+                if (pinAxis === 'x') {
+                    span0 = ch.scales.x.max - ch.scales.x.min;
+                    anchor = ch.scales.x.min + fx0 * span0;
+                } else {
+                    const [y0] = yWindow();
+                    span0 = ySpan();
+                    anchor = y0 + (1 - fy0) * span0;
+                }
+                return;
+            }
             if (e.touches.length !== 1) return;
             startX = e.touches[0].clientX;
-            const sc = ch.scales.x;
-            scaleMin = sc.min;
-            scaleMax = sc.max;
-            isPanning = false;
+            startY = e.touches[0].clientY;
+            xMin0 = ch.scales.x.min;
+            xMax0 = ch.scales.x.max;
+            [yMin0, yMax0] = yWindow();
+            axis = null;
+            tapCandidate = true;
+            tapT0 = Date.now();
         }, { passive: true });
 
         chartEl.addEventListener('touchmove', (e) => {
+            const p = plot();
+            if (p.width <= 0 || p.height <= 0) return;
+
+            if (pinAxis) {
+                if (e.touches.length < 2) return;
+                e.preventDefault();
+                tapCandidate = false;
+                // Растягиваем пальцы → меньше единиц измерения на пиксель.
+                const k = dist0 / Math.max(touchDist(e.touches), 1);
+                // Якорь (точка перекрестия) не зависит от текущего положения
+                // пальцев, поэтому жест чистый зум: точка стоит на месте.
+                if (pinAxis === 'x') {
+                    let span = Math.min(MAX_SPAN, Math.max(MIN_SPAN, span0 * k));
+                    const min = anchor - fx0 * span;
+                    ch.setScale('x', { min, max: min + span });
+                    // Держим окно зафиксированным, иначе polling через refresh()
+                    // вернёт прежнее полное окно.
+                    followLive = false;
+                    visibleRange = [min, min + span];
+                } else {
+                    const span = span0 * k;
+                    const min = anchor - (1 - fy0) * span;
+                    applyY(min, min + span);
+                }
+                return;
+            }
+
             if (e.touches.length !== 1) return;
             const dx = e.touches[0].clientX - startX;
-            if (!isPanning) {
-                if (Math.abs(dx) < 8) return; // dead zone
-                isPanning = true;
+            const dy = e.touches[0].clientY - startY;
+            if (!axis) {
+                if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return; // dead zone
+                axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
             }
+            tapCandidate = false;
             e.preventDefault();
-            const w = ch.bbox.width;
-            if (w <= 0) return;
-            const dt = -(dx / w) * (scaleMax - scaleMin);
-            ch.setScale('x', { min: scaleMin + dt, max: scaleMax + dt });
+            if (axis === 'x') {
+                const dt = -(dx / p.width) * (xMax0 - xMin0);
+                ch.setScale('x', { min: xMin0 + dt, max: xMax0 + dt });
+            } else {
+                // Палец вниз → содержимое едет вниз → видимый диапазон растёт.
+                const dv = (dy / p.height) * (yMax0 - yMin0);
+                applyY(yMin0 + dv, yMax0 + dv);
+            }
         }, { passive: false });
 
-        chartEl.addEventListener('touchend', () => {
-            if (!isPanning) return;
-            isPanning = false;
+        const finish = () => {
             const sc = ch.scales.x;
-            const mid = (sc.min + sc.max) / 2;
-            // Если пользователь свайпнул к «сейчас» — возвращаемся в live-режим.
+            const span = sc.max - sc.min;
             const nowSec = Date.now() / 1000;
-            if (mid > nowSec - 30) {
-                followLive = true;
-                visibleRange = null;
+            if (pinAxis === 'x') {
+                // Магнит к «сейчас» оставлен узким: только когда правый край окна
+                // реально дошёл до текущего времени. Иначе зум сдвигал бы окно
+                // к краю и точка перекрестия уезжала.
+                if (sc.max >= nowSec - Math.max(5, span * 0.02)) {
+                    followLive = true;
+                    liveSpan = span;
+                    // Зазор до «сейчас»: live продолжает ехать, но выбранная
+                    // точка остаётся на своём пикселе, а не прыгает к краю.
+                    livePad = Math.max(0, sc.max - nowSec);
+                    visibleRange = null;
+                } else {
+                    followLive = false;
+                    liveSpan = null;
+                    livePad = 0;
+                    visibleRange = [sc.min, sc.max];
+                }
                 $('pan-hint').classList.remove('show');
-            } else {
-                followLive = false;
-                visibleRange = [sc.min, sc.max];
                 updatePanHint(sc.min, sc.max);
+            } else if (axis === 'x') {
+                const mid = (sc.min + sc.max) / 2;
+                // Если пользователь свайпнул к «сейчас» — возвращаемся в live-режим,
+                // сохранив текущий масштаб окна.
+                if (mid > nowSec - 30) {
+                    followLive = true;
+                    liveSpan = span;
+                    livePad = 0;
+                    visibleRange = null;
+                    $('pan-hint').classList.remove('show');
+                } else {
+                    followLive = false;
+                    liveSpan = null;
+                    livePad = 0;
+                    visibleRange = [sc.min, sc.max];
+                    updatePanHint(sc.min, sc.max);
+                }
+            } else if (tapCandidate && Date.now() - tapT0 < 300) {
+                // Одиночный тап — запоминаем точку перекрестия как будущий якорь зума.
+                const r = rect();
+                poiX = startX - r.left;
+                poiY = startY - r.top;
+                // Ставим перекрестие сами: на touch браузер не всегда шлёт
+                // mousemove, а якорь зума должен совпадать с тем, что видно.
+                ch.setCursor({ left: poiX, top: poiY }, false, false);
+                // Двойной тап — вернуть автомасштаб по Y.
+                const now = Date.now();
+                if (now - lastTapT < 320) {
+                    resetYAxis();
+                    showToast('Y: автомасштаб');
+                    lastTapT = 0;
+                } else {
+                    lastTapT = now;
+                }
             }
-        });
+            axis = null;
+            pinAxis = null;
+            tapCandidate = false;
+        };
+
+        // Ждём пока не останется пальцев: при 2→1 завершать жест преждевременно нельзя.
+        const onTouchEnd = (e) => { if (e.touches.length === 0) finish(); };
+        chartEl.addEventListener('touchend', onTouchEnd);
+        chartEl.addEventListener('touchcancel', onTouchEnd);
     })();
+
+    // Вернуть автомасштаб по оси значений (двойной тап, ⟳, кнопки окна).
+    function resetYAxis() {
+        if (yAuto) return;
+        yAuto = true;
+        yRange = null;
+        ch.scales.y.auto = () => true;
+        // Сброс min/max + redraw: uPlot сам пересчитает Y по видимым данным.
+        ch.scales.y.min = null;
+        ch.scales.y.max = null;
+        ch.redraw();
+    }
 
     function updatePanHint(lo, hi) {
         if (dataT1 == null) return;
@@ -364,11 +574,13 @@
 
         try {
             const now = Date.now() / 1000;
-            const spanSec = parseSpan(store.span);
+            const spanSec = liveSpan || parseSpan(store.span);
             let t0, t1;
             if (followLive) {
-                t0 = now - spanSec;
-                t1 = now;
+                // livePad держит правый край там же, где его оставил жест:
+                // окно едет за временем, но выбранная точка не уезжает.
+                t1 = now + livePad;
+                t0 = t1 - spanSec;
             } else if (visibleRange) {
                 t0 = visibleRange[0];
                 t1 = visibleRange[1];
@@ -420,6 +632,8 @@
             } else if (visibleRange) {
                 ch.setScale('x', { min: visibleRange[0], max: visibleRange[1] });
             }
+            // Ручной масштаб по Y трогать не нужно: у scale.auto()=false
+            // пересчёта нет, и uPlot держит установленные min/max.
 
             // Последнее НЕ-null значение каждого выбранного тега (для чипов).
             for (const id of ids) {
@@ -452,6 +666,9 @@
         const ids = store.tagIds;
         if (ids.length === prevTagCount) return;
         prevTagCount = ids.length;
+        // Разные сигналы — разные величины: ручной масштаб по Y больше не уместен.
+        yAuto = true;
+        yRange = null;
         makeChart();
     }
 
@@ -528,7 +745,10 @@
         paused = false;
         $('pause-btn').textContent = '⏸';
         followLive = true;
+        liveSpan = null;
+        livePad = 0;
         visibleRange = null;
+        resetYAxis();
         $('pan-hint').classList.remove('show');
         refresh();
     };
@@ -539,7 +759,10 @@
             store.span = b.dataset.span;
             markSpan();
             followLive = true;
+            liveSpan = null; // кнопка окна отменяет пользовательский зум
+            livePad = 0;
             visibleRange = null;
+            resetYAxis();    // и ручной масштаб по значениям
             $('pan-hint').classList.remove('show');
             refresh();
         };
