@@ -3619,6 +3619,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "log",
+ "smallvec",
  "tokio",
  "tokio-util",
 ]

@@ -1,8 +1,12 @@
-//! Драйвер Modbus TCP Client.
+//! Драйвер Modbus Client.
 //!
-//! Транспорт — tokio-modbus (TCP, MBAP). Соседние адреса одной области
-//! читаются одним запросом (merge_gap=8), области FC03/FC04/FC01/FC02.
-//! Значения публикуем в реестр — масштабирование и журнал делают своё дело.
+//! Транспорт — tokio-modbus. Два режима, выбираемых полем config `protocol`:
+//!   * `tcp` (по умолчанию) — Modbus TCP, кадры с MBAP-заголовком;
+//!   * `rtu_over_tcp` — Modbus RTU поверх сырого TCP-потока: адрес устройства
+//!     + PDU + CRC16, без MBAP (CRC и фрейминг считает tokio-modbus).
+//! Соседние адреса одной области читаются одним запросом (merge_gap=8),
+//! области FC03/FC04/FC01/FC02. Значения публикуем в реестр — масштабирование
+//! и журнал делают своё дело.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -10,12 +14,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
-use tokio_modbus::client::{tcp as mb_tcp, Context as MbContext, Reader};
+use tokio::net::TcpStream;
+use tokio_modbus::client::{rtu as mb_rtu, tcp as mb_tcp, Context as MbContext, Reader};
 use tokio_modbus::Slave;
 
 use crate::core::tag_point::TagPoint;
 use crate::core::tag_registry::TagRegistry;
-use crate::models::{cfg_i64, cfg_str, Connection};
+use crate::models::{cfg_i64, cfg_str, Connection, ConnConfig};
 
 use super::base::{
     fmt_poll_status, mark_cycle_errors, poll_period, submit_values, update_stats, DriverState,
@@ -72,6 +77,48 @@ fn area_limit(area: &str) -> usize {
         MAX_BITS_PER_REQUEST as usize
     } else {
         MAX_REGS_PER_REQUEST as usize
+    }
+}
+
+/// Транспорт Modbus-клиента. Выбор — полем config `protocol`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// Modbus TCP с MBAP-заголовком (по умолчанию, обратная совместимость).
+    Tcp,
+    /// Modbus RTU поверх сырого TCP-потока (адрес + PDU + CRC16, без MBAP).
+    RtuOverTcp,
+}
+
+impl Transport {
+    /// Разбирает поле config `protocol`. Неизвестное/отсутствующее значение —
+    /// Tcp, чтобы старые подключения (без ключа) работали как раньше.
+    pub fn from_config(cfg: &ConnConfig) -> Self {
+        match cfg_str(cfg, "protocol", "tcp").trim().to_lowercase().as_str() {
+            "rtu_over_tcp" | "rtu-over-tcp" | "rtu" | "rtutcp" => Transport::RtuOverTcp,
+            _ => Transport::Tcp,
+        }
+    }
+}
+
+/// Открывает Modbus-соединение выбранным транспортом.
+///
+/// Оба транспорта от tokio-modbus дают один и тот же `Context`, поэтому
+/// дальнейший цикл опроса (read_blocks/decode_raw) от режима не зависит.
+async fn open_transport(
+    transport: Transport,
+    addr: SocketAddr,
+    slave_id: u8,
+) -> Result<MbContext, String> {
+    match transport {
+        Transport::Tcp => mb_tcp::connect_slave(addr, Slave(slave_id))
+            .await
+            .map_err(|e| e.to_string()),
+        Transport::RtuOverTcp => {
+            let stream = TcpStream::connect(addr)
+                .await
+                .map_err(|e| format!("TCP connect {addr}: {e}"))?;
+            Ok(mb_rtu::attach_slave(stream, Slave(slave_id)))
+        }
     }
 }
 
@@ -289,6 +336,7 @@ pub async fn run_modbus_client(
     let ip = cfg_str(&conn_cfg.config, "ip", "127.0.0.1");
     let port = cfg_i64(&conn_cfg.config, "port", 502).clamp(1, 65535) as u16;
     let slave_id = cfg_i64(&conn_cfg.config, "slave_id", 1).clamp(0, 255) as u8;
+    let transport = Transport::from_config(&conn_cfg.config);
 
     let addr = match ip.parse::<IpAddr>() {
         Ok(a) => SocketAddr::new(a, port),
@@ -318,12 +366,12 @@ pub async fn run_modbus_client(
         if ctx.is_none() {
             state.set_status("Connecting...");
             let opened =
-                match tokio::time::timeout(timeout, mb_tcp::connect_slave(addr, Slave(slave_id)))
+                match tokio::time::timeout(timeout, open_transport(transport, addr, slave_id))
                     .await
                 {
                     Ok(Ok(c)) => Some(c),
                     Ok(Err(e)) => {
-                        *state.last_error.lock() = Some(e.to_string());
+                        *state.last_error.lock() = Some(e);
                         None
                     }
                     Err(_) => {
@@ -416,6 +464,7 @@ pub async fn run_modbus_client(
 mod tests {
     use super::*;
     use crate::models::Tag;
+    use serde_json::json;
 
     fn tag(id: i64, address: &str, data_type: &str) -> Arc<TagPoint> {
         let t = Tag::new(
@@ -514,5 +563,36 @@ mod tests {
         use std::io::{Error, ErrorKind as K};
         let e = Error::new(K::Other, "Exception response: code 2 (IllegalDataAddress)");
         assert!(!is_transport_io_err(&e));
+    }
+
+    /// Поле config `protocol` выбирает транспорт. Отсутствие/неизвестное
+    /// значение — Tcp (обратная совместимость со старыми подключениями).
+    #[test]
+    fn transport_parsed_from_config() {
+        let cfg = |pairs: &[(&str, serde_json::Value)]| -> ConnConfig {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect()
+        };
+        // Пустой конфиг и "tcp" — классический MBAP.
+        assert_eq!(Transport::from_config(&cfg(&[])), Transport::Tcp);
+        assert_eq!(
+            Transport::from_config(&cfg(&[("protocol", json!("tcp"))])),
+            Transport::Tcp
+        );
+        // Все принятые написания RTU-over-TCP.
+        for p in ["rtu_over_tcp", "rtu-over-tcp", "RTU", "rtutcp", " rtu_over_tcp "] {
+            assert_eq!(
+                Transport::from_config(&cfg(&[("protocol", json!(p))])),
+                Transport::RtuOverTcp,
+                "protocol={p}"
+            );
+        }
+        // Мусор/регистр TCP — не RTU.
+        assert_eq!(
+            Transport::from_config(&cfg(&[("protocol", json!("udp"))])),
+            Transport::Tcp
+        );
     }
 }

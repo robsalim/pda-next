@@ -19,7 +19,7 @@ tracing = { workspace = true }
 parking_lot = "0.12"
 
 rusqlite = { version = "0.31", features = ["bundled", "chrono"] }
-tokio-modbus = { version = "0.11", default-features = false, features = ["tcp", "server"] }
+tokio-modbus = { version = "0.11", default-features = false, features = ["tcp", "rtu", "server"] }
 byteorder = "1"
 regex = "1"
 once_cell = "1"

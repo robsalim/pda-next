@@ -479,6 +479,7 @@ function ioConnForm(conn, autoTsap) {
             [1,2,3,4,5,6,7].map(n => `<option value="${n}"${n === tsapDefault ? ' selected' : ''}>${n} — ${tsapLabel(n)}</option>`).join('')
         }</select><div id="c-tsap-hint" style="font-size:12px;color:var(--warn);margin-top:4px;${hintStyle}">Для LOGO! 8 (6ED1052-...-0BA2) ставьте <b>3 — Basic</b>. В LOGO!Soft Comfort: Tools → Ethernet Connections → Server Connection, Local TSAP = 0x0300.</div></div>
         <div class="modal-form-row" id="c-row-slave"><label>Slave ID:</label><input id="c-slave" type="number" min="1" max="255" value="${cfg.slave_id ?? 1}"></div>
+        <div class="modal-form-row" id="c-row-protocol"><label>Протокол:</label><select id="c-protocol"><option value="tcp"${(cfg.protocol || 'tcp') === 'tcp' ? ' selected' : ''}>Modbus TCP (MBAP)</option><option value="rtu_over_tcp"${cfg.protocol === 'rtu_over_tcp' ? ' selected' : ''}>Modbus RTU over TCP</option></select></div>
         <div class="modal-form-row" id="c-row-poll"><label>Период опроса (мс):</label><input id="c-poll" type="number" min="1" max="60000" step="5" value="${c.poll_interval_ms ?? 100}"></div>
         <div class="modal-form-row" id="c-row-enabled"><label>Включено:</label><input id="c-enabled" type="checkbox"${conn ? (c.enabled ? ' checked' : '') : ' checked'} style="flex:0"></div>
         <div class="modal-btns">
@@ -513,6 +514,7 @@ function ioConnDriverChanged(isNew) {
     document.getElementById('c-row-slot').style.display = isS7 ? '' : 'none';
     document.getElementById('c-row-tsap').style.display = isS7 ? '' : 'none';
     document.getElementById('c-row-slave').style.display = dt === 'modbus_client' ? '' : 'none';
+    document.getElementById('c-row-protocol').style.display = dt === 'modbus_client' ? '' : 'none';
     document.getElementById('c-row-poll').style.display = isVirt ? 'none' : '';
     document.getElementById('c-row-enabled').style.display = isVirt ? 'none' : '';
     if (!isVirt) document.getElementById('c-port').value = isS7 ? 102 : 502;
@@ -541,7 +543,10 @@ async function ioConnSave(id) {
         config.slot = Number(document.getElementById('c-slot').value);
         config.connection_type = Number(document.getElementById('c-tsap').value);
     }
-    else if (dt === 'modbus_client') { config.slave_id = Number(document.getElementById('c-slave').value); }
+    else if (dt === 'modbus_client') {
+        config.slave_id = Number(document.getElementById('c-slave').value);
+        config.protocol = document.getElementById('c-protocol').value;
+    }
     const body = {
         name: document.getElementById('c-name').value.trim() || 'Connection',
         driver_type: dt,

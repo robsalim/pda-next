@@ -9,7 +9,7 @@ pub fn get_driver_label(driver_type: &str) -> String {
     match normalize_driver_type(driver_type).as_str() {
         "snap7" => "snap7 (Siemens S7-300/400/1200/1500)".into(),
         "snap7_s200" => "snap7 (Siemens S7-200 SMART, V-память)".into(),
-        "modbus_client" => "tokio-modbus (Modbus TCP Client)".into(),
+        "modbus_client" => "tokio-modbus (Modbus TCP / RTU-over-TCP Client)".into(),
         "modbus_server" => "Modbus TCP Server (встроенный)".into(),
         "virtual" => "Виртуальные сигналы (выражения)".into(),
         other => other.into(),
