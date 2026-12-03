@@ -100,6 +100,9 @@ tar -xzf "$TARBALL" -C "$SRC_DIR" --strip-components=1 --overwrite
 
 [ -f "$SRC_DIR/Cargo.toml" ] || die "В $SRC_DIR нет Cargo.toml — что-то не так с архивом"
 
+# tar не сохраняет executable-бит — восстановим, иначе крон не сможет запустить скрипт
+chmod +x "$SRC_DIR/update-pda.sh" 2>/dev/null || true
+
 # ---------- 2. остановить ---------- 
 log "systemctl stop $SERVICE"
 systemctl stop "$SERVICE"
